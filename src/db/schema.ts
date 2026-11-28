@@ -76,6 +76,10 @@ export const dailyLogs = pgTable('daily_logs', {
   statusConferencia: text('status_conferencia').notNull(),
   boletimFechadoId: text('boletim_fechado_id'),
   boletimFechadoCodigo: text('boletim_fechado_codigo'),
+  fotoUrl: text('foto_url'),
+  fotoLegenda: text('foto_legenda'),
+  latitude: doublePrecision('latitude'),
+  longitude: doublePrecision('longitude'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -101,6 +105,8 @@ export const rncs = pgTable('rncs', {
   dataEncerramento: text('data_encerramento'),
   fotoUrl: text('foto_url'),
   fotoLegenda: text('foto_legenda'),
+  fotoCorrecaoUrl: text('foto_correcao_url'),
+  fotoCorrecaoLegenda: text('foto_correcao_legenda'),
   latitude: doublePrecision('latitude'),
   longitude: doublePrecision('longitude'),
   createdAt: timestamp('created_at').defaultNow().notNull(),

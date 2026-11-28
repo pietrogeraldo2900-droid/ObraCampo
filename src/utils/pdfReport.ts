@@ -67,6 +67,106 @@ export function buildFilteredReportState(
   };
 }
 
+export interface ReportMeasurementRow {
+  id: string;
+  codigo: string;
+  descricao: string;
+  nucleo: string;
+  unidade: string;
+  qtdContratada: number;
+  qtdAcumulada: number;
+  percentualReal: number;
+  valorMedido: number;
+}
+
+export interface ReportMeasurementSummary {
+  rows: ReportMeasurementRow[];
+  totalMedido: number;
+  totalContrato: number;
+  avancoFisicoGlobal: number;
+  isFrozenSnapshot: boolean;
+}
+
+export function computeReportMeasurementView(
+  rawState: FieldWorkspaceState,
+  filteredState: FieldWorkspaceState,
+  options: PdfReportOptions
+): ReportMeasurementSummary {
+  const bulletinFilter = options.selectedBulletinId || 'todos';
+  const nucleoFilter = options.selectedNucleo || 'Todos';
+  const liveMetrics = computeGlobalMetrics(filteredState);
+
+  if (bulletinFilter !== 'todos' && bulletinFilter !== 'aberto') {
+    const matched = rawState.bulletins.find((b) => b.id === bulletinFilter);
+    if (matched && Array.isArray(matched.itensSnapshot) && matched.itensSnapshot.length > 0) {
+      const rawServiceMap = new Map(rawState.services.map((s) => [s.id, s]));
+      const rows: ReportMeasurementRow[] = [];
+      let totalContrato = 0;
+
+      for (const snap of matched.itensSnapshot) {
+        const refService = rawServiceMap.get(snap.servicoId);
+        const itemNucleo = snap.nucleo || refService?.nucleo || 'Frente Principal';
+        if (nucleoFilter !== 'Todos' && itemNucleo !== nucleoFilter) {
+          continue;
+        }
+        const qtdContratada = snap.qtdContratada ?? refService?.qtdContratada ?? 0;
+        const precoUnitario =
+          snap.precoUnitario ??
+          refService?.precoUnitario ??
+          (snap.qtdAcumulada > 0 ? snap.valorAcumulado / snap.qtdAcumulada : 0);
+        const valorContratado = qtdContratada * precoUnitario;
+        totalContrato += valorContratado;
+
+        const percentualReal =
+          qtdContratada > 0 ? (snap.qtdAcumulada / qtdContratada) * 100 : 0;
+
+        rows.push({
+          id: snap.servicoId,
+          codigo: snap.codigo,
+          descricao: snap.descricao,
+          nucleo: itemNucleo,
+          unidade: snap.unidade,
+          qtdContratada,
+          qtdAcumulada: snap.qtdAcumulada,
+          percentualReal,
+          valorMedido: snap.valorAcumulado,
+        });
+      }
+
+      const totalMedido = rows.reduce((acc, r) => acc + r.valorMedido, 0);
+      const effectiveContrato = totalContrato > 0 ? totalContrato : liveMetrics.valorTotalContrato;
+      const avancoFisicoGlobal =
+        effectiveContrato > 0 ? (totalMedido / effectiveContrato) * 100 : 0;
+
+      return {
+        rows,
+        totalMedido,
+        totalContrato: effectiveContrato,
+        avancoFisicoGlobal,
+        isFrozenSnapshot: true,
+      };
+    }
+  }
+
+  return {
+    rows: liveMetrics.serviceSummaries.map((row) => ({
+      id: row.service.id,
+      codigo: row.service.codigo,
+      descricao: row.service.descricao,
+      nucleo: row.service.nucleo,
+      unidade: row.service.unidade,
+      qtdContratada: row.service.qtdContratada,
+      qtdAcumulada: row.qtdAcumulada,
+      percentualReal: row.percentualReal,
+      valorMedido: row.valorMedido,
+    })),
+    totalMedido: liveMetrics.valorTotalMedido,
+    totalContrato: liveMetrics.valorTotalContrato,
+    avancoFisicoGlobal: liveMetrics.avancoFisicoGlobal,
+    isFrozenSnapshot: false,
+  };
+}
+
 interface LoadedImage {
   dataUrl: string;
   width: number;
@@ -136,6 +236,7 @@ export async function generateTechnicalPdfReport(
   const bottomLimit = pageHeight - 18;
 
   const metrics = computeGlobalMetrics(state);
+  const measurementView = computeReportMeasurementView(rawState, state, options);
   const serviceMap = new Map(state.services.map((s) => [s.id, s]));
   const emissionDate = formatDateBR(new Date().toISOString().slice(0, 10));
 
@@ -208,17 +309,19 @@ export async function generateTechnicalPdfReport(
   const kpiData = [
     {
       label: 'Avanço Físico Global',
-      value: `${formatNumberBR(metrics.avancoFisicoGlobal, 1)}%`,
+      value: `${formatNumberBR(measurementView.avancoFisicoGlobal, 1)}%`,
       accent: false,
     },
     {
-      label: 'Valor Medido Acumulado',
-      value: formatCurrencyBRL(metrics.valorTotalMedido),
+      label: measurementView.isFrozenSnapshot
+        ? 'Acumulado no Fechamento'
+        : 'Valor Medido Acumulado',
+      value: formatCurrencyBRL(measurementView.totalMedido),
       accent: true,
     },
     {
       label: 'Valor Total do Contrato',
-      value: formatCurrencyBRL(metrics.valorTotalContrato),
+      value: formatCurrencyBRL(measurementView.totalContrato),
       accent: false,
     },
     {
@@ -272,14 +375,18 @@ export async function generateTechnicalPdfReport(
 
   // --- Section 1: Boletim de Medição ---
   if (options.includeMeasurement) {
-    drawSectionHeading('Boletim de Medição Consolidado por Serviço');
+    drawSectionHeading(
+      measurementView.isFrozenSnapshot
+        ? 'Boletim de Medição Consolidado (Memória Congelada do Fechamento)'
+        : 'Boletim de Medição Consolidado por Serviço'
+    );
 
-    const bodyRows = metrics.serviceSummaries.map((row) => [
-      row.service.codigo,
-      `${row.service.descricao}\n${row.service.nucleo}`,
-      `${formatNumberBR(row.service.qtdContratada, 1)} ${row.service.unidade}`,
-      `${formatNumberBR(row.qtdAcumulada, 1)} ${row.service.unidade}`,
-      `${formatNumberBR(row.percentualAvanco, 1)}%`,
+    const bodyRows = measurementView.rows.map((row) => [
+      row.codigo,
+      `${row.descricao}\n${row.nucleo}`,
+      `${formatNumberBR(row.qtdContratada, 1)} ${row.unidade}`,
+      `${formatNumberBR(row.qtdAcumulada, 1)} ${row.unidade}`,
+      `${formatNumberBR(row.percentualReal, 1)}%`,
       formatCurrencyBRL(row.valorMedido),
     ]);
 
@@ -291,7 +398,7 @@ export async function generateTechnicalPdfReport(
       foot: [
         [
           { content: 'Total Medido Acumulado', colSpan: 5, styles: { halign: 'left' } },
-          { content: formatCurrencyBRL(metrics.valorTotalMedido), styles: { halign: 'right' } },
+          { content: formatCurrencyBRL(measurementView.totalMedido), styles: { halign: 'right' } },
         ],
       ],
       styles: {
@@ -335,10 +442,16 @@ export async function generateTechnicalPdfReport(
     const sortedLogs = [...state.logs].sort((a, b) => b.data.localeCompare(a.data));
     const logRows = sortedLogs.map((log) => {
       const srv = serviceMap.get(log.servicoId);
+      const extras: string[] = [];
+      if (log.fotoUrl) extras.push('Foto anexada');
+      if (typeof log.latitude === 'number' && typeof log.longitude === 'number') {
+        extras.push(`GPS: ${log.latitude.toFixed(4)}, ${log.longitude.toFixed(4)}`);
+      }
+      const extraSuffix = extras.length > 0 ? `\n[${extras.join(' | ')}]` : '';
       return [
         formatDateBR(log.data),
         `${log.nucleo}\n${log.equipe}`,
-        `${srv?.codigo ?? '-'} — ${srv?.descricao ?? 'Serviço removido'}\n${log.observacoes}`,
+        `${srv?.codigo ?? '-'} — ${srv?.descricao ?? 'Serviço removido'}\n${log.observacoes}${extraSuffix}`,
         `${formatNumberBR(log.quantidadeExecutada, 1)} ${srv?.unidade ?? ''}`,
         log.statusConferencia,
       ];
@@ -391,10 +504,17 @@ export async function generateTechnicalPdfReport(
       cursorY += 10;
     } else {
       for (const rnc of state.rncs) {
-        const loadedPhoto = rnc.fotoUrl ? await loadImageAsJpegDataUrl(rnc.fotoUrl) : null;
+        const loadedBefore = rnc.fotoUrl ? await loadImageAsJpegDataUrl(rnc.fotoUrl) : null;
+        const loadedAfter = rnc.fotoCorrecaoUrl
+          ? await loadImageAsJpegDataUrl(rnc.fotoCorrecaoUrl)
+          : null;
 
-        const hasPhoto = Boolean(loadedPhoto);
-        const textColWidth = hasPhoto ? contentWidth - 62 : contentWidth - 8;
+        const hasBefore = Boolean(loadedBefore);
+        const hasAfter = Boolean(loadedAfter);
+        const hasAnyPhoto = hasBefore || hasAfter;
+        const hasBothPhotos = hasBefore && hasAfter;
+        const photoZoneWidth = hasBothPhotos ? 76 : hasAnyPhoto ? 56 : 0;
+        const textColWidth = hasAnyPhoto ? contentWidth - photoZoneWidth - 6 : contentWidth - 8;
 
         doc.setFontSize(8);
         const localLines = doc.splitTextToSize(rnc.localExato, textColWidth);
@@ -417,7 +537,7 @@ export async function generateTechnicalPdfReport(
           respLines.length * 3.6 +
           10;
 
-        const cardHeight = Math.max(textBlockHeight, hasPhoto ? 50 : 34);
+        const cardHeight = Math.max(textBlockHeight, hasAnyPhoto ? 50 : 34);
         ensureSpace(cardHeight + 4);
 
         const cardTop = cursorY;
@@ -483,21 +603,60 @@ export async function generateTechnicalPdfReport(
         doc.setTextColor(100, 116, 139);
         doc.text(respLines, innerX, innerY);
 
-        // Embedded Photographic Evidence on right
-        if (loadedPhoto) {
+        // Embedded Photographic Evidence on right (Antes × Depois)
+        if (hasBothPhotos && loadedBefore && loadedAfter) {
+          const singleW = 34;
+          const singleH = 28;
+          const gap = 3;
+          const rightStartX = marginX + contentWidth - (singleW * 2 + gap + 3);
+          const boxY = cardTop + 7.5;
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.5);
+          doc.setTextColor(185, 28, 28);
+          doc.text('ANTES (OCORRÊNCIA)', rightStartX, cardTop + 5.5);
+          doc.addImage(loadedBefore.dataUrl, 'JPEG', rightStartX, boxY, singleW, singleH);
+          doc.setDrawColor(203, 213, 225);
+          doc.rect(rightStartX, boxY, singleW, singleH);
+          if (rnc.fotoLegenda) {
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6);
+            doc.setTextColor(100, 116, 139);
+            const capLines = doc.splitTextToSize(rnc.fotoLegenda, singleW).slice(0, 2);
+            doc.text(capLines, rightStartX, boxY + singleH + 3);
+          }
+
+          const afterX = rightStartX + singleW + gap;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.5);
+          doc.setTextColor(21, 128, 61);
+          doc.text('DEPOIS (CORREÇÃO)', afterX, cardTop + 5.5);
+          doc.addImage(loadedAfter.dataUrl, 'JPEG', afterX, boxY, singleW, singleH);
+          doc.setDrawColor(203, 213, 225);
+          doc.rect(afterX, boxY, singleW, singleH);
+          if (rnc.fotoCorrecaoLegenda) {
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6);
+            doc.setTextColor(100, 116, 139);
+            const capLines = doc.splitTextToSize(rnc.fotoCorrecaoLegenda, singleW).slice(0, 2);
+            doc.text(capLines, afterX, boxY + singleH + 3);
+          }
+        } else if (loadedBefore || loadedAfter) {
+          const photo = loadedBefore ?? loadedAfter!;
+          const caption = loadedBefore ? rnc.fotoLegenda : rnc.fotoCorrecaoLegenda;
           const boxX = marginX + contentWidth - 54;
           const boxY = cardTop + 4;
           const boxW = 50;
           const boxH = 37.5;
-          doc.addImage(loadedPhoto.dataUrl, 'JPEG', boxX, boxY, boxW, boxH);
+          doc.addImage(photo.dataUrl, 'JPEG', boxX, boxY, boxW, boxH);
           doc.setDrawColor(203, 213, 225);
           doc.rect(boxX, boxY, boxW, boxH);
 
-          if (rnc.fotoLegenda) {
+          if (caption) {
             doc.setFont('helvetica', 'normal');
             doc.setFontSize(6.5);
             doc.setTextColor(100, 116, 139);
-            const capLines = doc.splitTextToSize(rnc.fotoLegenda, boxW).slice(0, 2);
+            const capLines = doc.splitTextToSize(caption, boxW).slice(0, 2);
             doc.text(capLines, boxX, boxY + boxH + 3.2);
           }
         }
@@ -527,7 +686,7 @@ export async function generateTechnicalPdfReport(
       {
         name: 'Preposto da Contratada',
         role: 'Ciência de Medição e RNCs',
-        sub: 'Data: ____/____/2026',
+        sub: `Data: ____/____/${new Date().getFullYear()}`,
       },
     ];
 

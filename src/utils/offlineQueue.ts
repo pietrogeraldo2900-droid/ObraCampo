@@ -1,6 +1,8 @@
 import {
+  CatalogRenameBatch,
   DailyLogEntry,
   MeasurementBulletin,
+  PlannedCurvePoint,
   ProjectCatalogs,
   ProjectConfig,
   RncRecord,
@@ -14,16 +16,25 @@ import {
   saveCloudCatalogs,
   saveCloudConfig,
   saveCloudLog,
+  saveCloudPlannedCurve,
   saveCloudRnc,
   saveCloudService,
+  saveCloudServicesBatch,
 } from '../lib/api';
 
 const OFFLINE_QUEUE_KEY = 'obracampo_offline_queue_v1';
 
 export type OfflineMutation =
   | { id: string; projectId: string; kind: 'save_config'; payload: ProjectConfig }
-  | { id: string; projectId: string; kind: 'save_catalogs'; payload: ProjectCatalogs }
+  | {
+      id: string;
+      projectId: string;
+      kind: 'save_catalogs';
+      payload: ProjectCatalogs | { catalogs: ProjectCatalogs; renames?: CatalogRenameBatch };
+    }
+  | { id: string; projectId: string; kind: 'save_curve'; payload: PlannedCurvePoint[] }
   | { id: string; projectId: string; kind: 'save_service'; payload: ServiceItem }
+  | { id: string; projectId: string; kind: 'batch_services'; payload: ServiceItem[] }
   | { id: string; projectId: string; kind: 'delete_service'; payload: { id: string } }
   | { id: string; projectId: string; kind: 'save_log'; payload: DailyLogEntry }
   | { id: string; projectId: string; kind: 'delete_log'; payload: { id: string } }
@@ -83,11 +94,23 @@ export async function flushOfflineQueue(
         case 'save_config':
           await saveCloudConfig(token, item.projectId, item.payload);
           break;
-        case 'save_catalogs':
-          await saveCloudCatalogs(token, item.projectId, item.payload);
+        case 'save_catalogs': {
+          const payload = item.payload;
+          if ('catalogs' in payload) {
+            await saveCloudCatalogs(token, item.projectId, payload.catalogs, payload.renames);
+          } else {
+            await saveCloudCatalogs(token, item.projectId, payload);
+          }
+          break;
+        }
+        case 'save_curve':
+          await saveCloudPlannedCurve(token, item.projectId, item.payload);
           break;
         case 'save_service':
           await saveCloudService(token, item.projectId, item.payload);
+          break;
+        case 'batch_services':
+          await saveCloudServicesBatch(token, item.projectId, item.payload);
           break;
         case 'delete_service':
           await removeCloudService(token, item.projectId, item.payload.id);

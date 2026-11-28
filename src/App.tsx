@@ -29,14 +29,17 @@ import {
 } from 'firebase/auth';
 import {
   AppSection,
+  CatalogRenameBatch,
   ChatMessageItem,
   DailyLogEntry,
   FieldWorkspaceState,
   MeasurementBulletin,
+  PlannedCurvePoint,
   ProjectCatalogs,
   ProjectConfig,
   ProjectSummary,
   RncRecord,
+  RncSeverity,
   RncStatus,
   ServiceItem,
 } from './types/field';
@@ -45,7 +48,12 @@ import {
   INITIAL_WORKSPACE_STATE,
   createDefaultCatalogsForNewProject,
 } from './data/initialData';
-import { computeGlobalMetrics, formatNumberBR } from './utils/calculations';
+import {
+  computeGlobalMetrics,
+  formatNumberBR,
+  generateNextRncCode,
+  generatePlannedCurve,
+} from './utils/calculations';
 import { generateTechnicalPdfReport, PdfReportOptions } from './utils/pdfReport';
 import { auth, googleAuthProvider } from './lib/firebase';
 import {
@@ -63,8 +71,10 @@ import {
   saveCloudCatalogs,
   saveCloudConfig,
   saveCloudLog,
+  saveCloudPlannedCurve,
   saveCloudRnc,
   saveCloudService,
+  saveCloudServicesBatch,
 } from './lib/api';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
@@ -73,10 +83,15 @@ import {
   loadOfflineQueue,
   OfflineMutation,
 } from './utils/offlineQueue';
+import {
+  loadCachedWorkspaceForUser,
+  saveCachedProjectsForUser,
+  saveCachedWorkspaceForUser,
+} from './utils/offlineDb';
 import { DashboardView } from './components/DashboardView';
 import { DailyLogView } from './components/DailyLogView';
 import { MeasurementView } from './components/MeasurementView';
-import { RncView } from './components/RncView';
+import { RncStatusFilterOption, RncView } from './components/RncView';
 import { ReportView } from './components/ReportView';
 import { FieldMapView } from './components/FieldMapView';
 import { AssistantView } from './components/AssistantView';
@@ -275,6 +290,7 @@ export default function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const loadedUidRef = useRef<string | null>(null);
+  const [cloudHydratedUid, setCloudHydratedUid] = useState<string | null>(null);
 
   // Offline / PWA Queue state
   const isOnline = useOnlineStatus();
@@ -290,6 +306,11 @@ export default function App() {
   // Shared modal triggers from header / dashboard shortcuts
   const [dailyModalOpen, setDailyModalOpen] = useState(false);
   const [rncModalOpen, setRncModalOpen] = useState(false);
+  const [rncPresetFilter, setRncPresetFilter] = useState<{
+    status?: RncStatusFilterOption;
+    severity?: 'Todas' | RncSeverity;
+    nonce: number;
+  }>({ nonce: 0 });
 
   // Direct PDF generation state
   const [reportOptions, setReportOptions] = useState<PdfReportOptions>({
@@ -324,6 +345,29 @@ export default function App() {
         setAuthToken(null);
         setCloudProjects([]);
         loadedUidRef.current = null;
+        setCloudHydratedUid(null);
+        return;
+      }
+
+      if (loadedUidRef.current === user.uid) {
+        try {
+          const freshToken = await user.getIdToken();
+          setAuthToken(freshToken);
+        } catch {
+          // Offline token refresh ignored gracefully
+        }
+        return;
+      }
+
+      loadedUidRef.current = user.uid;
+      setSyncError(null);
+
+      // Hydrate immediately from IndexedDB cache when offline (or before network completes)
+      const cachedSnapshot = await loadCachedWorkspaceForUser(user.uid);
+      if (cachedSnapshot && !navigator.onLine) {
+        setCloudProjects(cachedSnapshot.projects);
+        setWorkspace(normalizeWorkspaceState(cachedSnapshot.workspace));
+        setCloudHydratedUid(user.uid);
         return;
       }
 
@@ -331,26 +375,30 @@ export default function App() {
         const freshToken = await user.getIdToken();
         setAuthToken(freshToken);
 
-        if (loadedUidRef.current !== user.uid) {
-          loadedUidRef.current = user.uid;
-          setSyncError(null);
-
-          // Flush any pending offline changes before loading fresh state
-          if (navigator.onLine && loadOfflineQueue().length > 0) {
-            const flushed = await flushOfflineQueue(freshToken);
-            setPendingQueueCount(flushed.remaining.length);
-          }
-
-          const [{ projects }, cloudWorkspace] = await Promise.all([
-            fetchCloudProjects(freshToken),
-            fetchCloudWorkspace(freshToken),
-          ]);
-          const cloudChat = await fetchCloudChatHistory(freshToken, cloudWorkspace.projectId);
-          setCloudProjects(projects);
-          setWorkspace(cloudWorkspace);
-          setChatMessages(cloudChat.messages);
+        // Flush any pending offline changes before loading fresh state
+        if (navigator.onLine && loadOfflineQueue().length > 0) {
+          const flushed = await flushOfflineQueue(freshToken);
+          setPendingQueueCount(flushed.remaining.length);
         }
+
+        const [{ projects }, cloudWorkspace] = await Promise.all([
+          fetchCloudProjects(freshToken),
+          fetchCloudWorkspace(freshToken),
+        ]);
+        const cloudChat = await fetchCloudChatHistory(freshToken, cloudWorkspace.projectId);
+        setCloudProjects(projects);
+        setWorkspace(cloudWorkspace);
+        setChatMessages(cloudChat.messages);
+        setCloudHydratedUid(user.uid);
+
+        void saveCachedProjectsForUser(user.uid, projects);
+        void saveCachedWorkspaceForUser(user.uid, cloudWorkspace);
       } catch (err) {
+        if (cachedSnapshot) {
+          setCloudProjects(cachedSnapshot.projects);
+          setWorkspace(normalizeWorkspaceState(cachedSnapshot.workspace));
+          setCloudHydratedUid(user.uid);
+        }
         if (navigator.onLine) {
           setSyncError(
             err instanceof Error
@@ -452,6 +500,17 @@ export default function App() {
     });
   }, [workspace, currentUser]);
 
+  // Mirror signed-in user workspace & projects into IndexedDB for real offline field access
+  useEffect(() => {
+    if (!currentUser || cloudHydratedUid !== currentUser.uid) return;
+    void saveCachedWorkspaceForUser(currentUser.uid, workspace);
+  }, [workspace, currentUser, cloudHydratedUid]);
+
+  useEffect(() => {
+    if (!currentUser || cloudHydratedUid !== currentUser.uid || cloudProjects.length === 0) return;
+    void saveCachedProjectsForUser(currentUser.uid, cloudProjects);
+  }, [cloudProjects, currentUser, cloudHydratedUid]);
+
   // Multi-obra switching, creation & deletion
   const handleSelectProject = async (nextProjectId: string) => {
     if (nextProjectId === workspace.projectId || switchingProject) return;
@@ -468,6 +527,17 @@ export default function App() {
     setSwitchingProject(true);
     setSyncError(null);
     try {
+      if (!navigator.onLine) {
+        const cached = await loadCachedWorkspaceForUser(currentUser.uid, nextProjectId);
+        if (cached) {
+          setWorkspace(normalizeWorkspaceState(cached.workspace));
+          setChatMessages([]);
+          return;
+        }
+        setSyncError('Esta obra ainda não foi aberta com internet para ficar disponível offline.');
+        return;
+      }
+
       const freshToken = await currentUser.getIdToken();
       setAuthToken(freshToken);
       const [nextWorkspace, nextChat] = await Promise.all([
@@ -477,9 +547,15 @@ export default function App() {
       setWorkspace(nextWorkspace);
       setChatMessages(nextChat.messages);
     } catch (err) {
-      setSyncError(
-        err instanceof Error ? err.message : 'Não foi possível alternar para a obra selecionada.'
-      );
+      const cached = await loadCachedWorkspaceForUser(currentUser.uid, nextProjectId);
+      if (cached) {
+        setWorkspace(normalizeWorkspaceState(cached.workspace));
+        setChatMessages([]);
+      } else {
+        setSyncError(
+          err instanceof Error ? err.message : 'Não foi possível alternar para a obra selecionada.'
+        );
+      }
     } finally {
       setSwitchingProject(false);
     }
@@ -536,7 +612,7 @@ export default function App() {
           logs: [],
           rncs: [],
           bulletins: [],
-          plannedCurve: INITIAL_WORKSPACE_STATE.plannedCurve,
+          plannedCurve: generatePlannedCurve(today, nextEnd),
         };
         setGuestProjects((prev) => ({ ...prev, [nextId]: createdWorkspace }));
         setWorkspace(createdWorkspace);
@@ -674,6 +750,13 @@ export default function App() {
   };
 
   const handleUpdateLog = (updated: DailyLogEntry) => {
+    const existing = workspace.logs.find((l) => l.id === updated.id);
+    if (existing?.boletimFechadoId) {
+      setSyncError(
+        `O apontamento pertence ao boletim fechado ${existing.boletimFechadoCodigo || ''} e não pode ser alterado.`
+      );
+      return;
+    }
     const pid = workspace.projectId;
     setWorkspace((prev) => ({
       ...prev,
@@ -687,6 +770,13 @@ export default function App() {
   };
 
   const handleDeleteLog = (id: string) => {
+    const existing = workspace.logs.find((l) => l.id === id);
+    if (existing?.boletimFechadoId) {
+      setSyncError(
+        `O apontamento pertence ao boletim fechado ${existing.boletimFechadoCodigo || ''} e não pode ser excluído.`
+      );
+      return;
+    }
     const pid = workspace.projectId;
     setWorkspace((prev) => ({
       ...prev,
@@ -701,7 +791,7 @@ export default function App() {
 
   const handleToggleLogStatus = (id: string) => {
     const target = workspace.logs.find((l) => l.id === id);
-    if (!target) return;
+    if (!target || target.boletimFechadoId) return;
     const pid = workspace.projectId;
     const updated: DailyLogEntry = {
       ...target,
@@ -734,6 +824,22 @@ export default function App() {
     return newItem;
   };
 
+  const handleBatchImportServices = (items: Array<Omit<ServiceItem, 'id'>>) => {
+    if (items.length === 0) return;
+    const baseTs = Date.now();
+    const created: ServiceItem[] = items.map((item, idx) => ({
+      ...item,
+      id: `srv-${baseTs}-${idx}`,
+    }));
+    const pid = workspace.projectId;
+    setWorkspace((prev) => ({ ...prev, services: [...prev.services, ...created] }));
+    void persistIfSignedIn((token) => saveCloudServicesBatch(token, pid, created), {
+      projectId: pid,
+      kind: 'batch_services',
+      payload: created,
+    });
+  };
+
   const handleUpdateService = (updated: ServiceItem) => {
     const pid = workspace.projectId;
     setWorkspace((prev) => ({
@@ -748,6 +854,13 @@ export default function App() {
   };
 
   const handleDeleteService = (id: string) => {
+    const linkedCount = workspace.logs.filter((l) => l.servicoId === id).length;
+    if (linkedCount > 0) {
+      setSyncError(
+        `Não é possível excluir este serviço: existem ${linkedCount} apontamento(s) vinculado(s) no Diário de Obra.`
+      );
+      return;
+    }
     const pid = workspace.projectId;
     setWorkspace((prev) => ({
       ...prev,
@@ -783,7 +896,22 @@ export default function App() {
     );
 
     void persistIfSignedIn(
-      (token) => closeCloudBulletin(token, pid, bulletin, proximoBoletim),
+      async (token) => {
+        const res = await closeCloudBulletin(token, pid, bulletin, proximoBoletim);
+        if (res.bulletin) {
+          const authoritative = res.bulletin;
+          setWorkspace((prev) =>
+            prev.projectId === pid
+              ? {
+                  ...prev,
+                  bulletins: prev.bulletins.map((b) =>
+                    b.id === authoritative.id ? authoritative : b
+                  ),
+                }
+              : prev
+          );
+        }
+      },
       {
         projectId: pid,
         kind: 'close_bulletin',
@@ -794,9 +922,7 @@ export default function App() {
 
   // RNC CRUD
   const handleAddRnc = (record: Omit<RncRecord, 'id' | 'codigo'>) => {
-    const year = new Date().getFullYear();
-    const nextNumber = workspace.rncs.length + 1;
-    const codigo = `RNC-${year}-${String(nextNumber).padStart(3, '0')}`;
+    const codigo = generateNextRncCode(workspace.rncs);
     const newRecord: RncRecord = {
       ...record,
       id: `rnc-${Date.now()}`,
@@ -883,14 +1009,65 @@ export default function App() {
     });
   };
 
-  const handleUpdateCatalogs = (catalogs: ProjectCatalogs) => {
+  const handleUpdateCatalogs = (catalogs: ProjectCatalogs, renames?: CatalogRenameBatch) => {
     const pid = workspace.projectId;
-    setWorkspace((prev) => ({ ...prev, catalogs }));
-    void persistIfSignedIn((token) => saveCloudCatalogs(token, pid, catalogs), {
+    setWorkspace((prev) => {
+      let nextServices = prev.services;
+      let nextLogs = prev.logs;
+      let nextRncs = prev.rncs;
+
+      if (renames?.nucleo && renames.nucleo.from !== renames.nucleo.to) {
+        const { from, to } = renames.nucleo;
+        nextServices = nextServices.map((s) => (s.nucleo === from ? { ...s, nucleo: to } : s));
+        nextLogs = nextLogs.map((l) => (l.nucleo === from ? { ...l, nucleo: to } : l));
+        nextRncs = nextRncs.map((r) => (r.nucleo === from ? { ...r, nucleo: to } : r));
+      }
+
+      if (renames?.equipe && renames.equipe.from !== renames.equipe.to) {
+        const { from, to } = renames.equipe;
+        nextLogs = nextLogs.map((l) => (l.equipe === from ? { ...l, equipe: to } : l));
+        nextRncs = nextRncs.map((r) =>
+          r.equipeResponsavel === from ? { ...r, equipeResponsavel: to } : r
+        );
+      }
+
+      return {
+        ...prev,
+        catalogs,
+        services: nextServices,
+        logs: nextLogs,
+        rncs: nextRncs,
+      };
+    });
+
+    void persistIfSignedIn((token) => saveCloudCatalogs(token, pid, catalogs, renames), {
       projectId: pid,
       kind: 'save_catalogs',
-      payload: catalogs,
+      payload: renames ? { catalogs, renames } : catalogs,
     });
+  };
+
+  const handleUpdatePlannedCurve = (curve: PlannedCurvePoint[]) => {
+    const pid = workspace.projectId;
+    setWorkspace((prev) => ({ ...prev, plannedCurve: curve }));
+    void persistIfSignedIn((token) => saveCloudPlannedCurve(token, pid, curve), {
+      projectId: pid,
+      kind: 'save_curve',
+      payload: curve,
+    });
+  };
+
+  const handleInspectRncs = (filter: {
+    status?: RncStatus | 'Vencidas';
+    severity?: RncSeverity;
+  }) => {
+    setRncPresetFilter((prev) => ({
+      status: filter.status ?? 'Todas',
+      severity: filter.severity ?? 'Todas',
+      nonce: prev.nonce + 1,
+    }));
+    setActiveSection('rnc');
+    setMobileMenuOpen(false);
   };
 
   const handleImportWorkspace = (nextState: FieldWorkspaceState) => {
@@ -1377,6 +1554,8 @@ export default function App() {
             <DashboardView
               state={workspace}
               onNavigate={navigateTo}
+              onInspectRncs={handleInspectRncs}
+              onUpdatePlannedCurve={handleUpdatePlannedCurve}
               onOpenNewLog={openQuickLogModal}
               onOpenNewRnc={openQuickRncModal}
             />
@@ -1407,6 +1586,7 @@ export default function App() {
               bulletins={workspace.bulletins}
               catalogs={workspace.catalogs}
               onAddService={handleAddService}
+              onBatchImportServices={handleBatchImportServices}
               onUpdateService={handleUpdateService}
               onDeleteService={handleDeleteService}
               onCloseBulletin={handleCloseBulletin}
@@ -1418,6 +1598,9 @@ export default function App() {
               rncs={workspace.rncs}
               catalogs={workspace.catalogs}
               authToken={authToken}
+              initialStatusFilter={rncPresetFilter.status}
+              initialSeverityFilter={rncPresetFilter.severity}
+              filterNonce={rncPresetFilter.nonce}
               onAddRnc={handleAddRnc}
               onUpdateRnc={handleUpdateRnc}
               onDeleteRnc={handleDeleteRnc}

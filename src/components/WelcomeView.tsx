@@ -39,23 +39,23 @@ const CORE_MODULES_GROUP_A: Array<{
   {
     num: '01.',
     section: 'dashboard',
-    title: 'Painel Executivo e Curva S',
+    title: 'Painel Executivo e Curva S Editável',
     description:
-      'Acompanhamento físico-financeiro previsto × realizado, produção diária de 30 dias e distribuição de RNCs por status e gravidade.',
+      'Acompanhamento físico-financeiro previsto × realizado com linha de base ajustável, produção diária de 30 dias e gráficos interativos de RNC.',
   },
   {
     num: '02.',
     section: 'diario',
-    title: 'Diário de Obra com Evidências',
+    title: 'Diário de Obra com Foto e GPS',
     description:
-      'Registro diário padronizado por núcleo, equipe, efetivo, clima e fotos de campo — com lançamento rápido de serviços em contratos novos.',
+      'Registro diário por núcleo, equipe, efetivo, clima, quantitativo executado, evidência fotográfica e coordenadas GPS de campo.',
   },
   {
     num: '03.',
     section: 'rnc',
-    title: 'Qualidade, RNC e Análise Visual',
+    title: 'Qualidade, RNC (Antes × Depois) e Prazos',
     description:
-      'Controle de não conformidades vinculadas a normas ABNT, DNIT e NR, gestão de prazos e diagnóstico assistido por imagem.',
+      'Controle de não conformidades com comparativo fotográfico Antes × Depois, alertas de prazo vencido, normas ABNT/NR e diagnóstico visual.',
   },
 ];
 
@@ -68,9 +68,9 @@ const CORE_MODULES_GROUP_B: Array<{
   {
     num: '04.',
     section: 'mapa',
-    title: 'Mapa GPS das Frentes e RNCs',
+    title: 'Mapa GPS da Obra e RNCs',
     description:
-      'Visualização georreferenciada dos núcleos de obra e ocorrências técnicas sobre mapa interativo para conferência espacial.',
+      'Visualização georreferenciada da localização da obra e das ocorrências técnicas (RNCs) sobre mapa interativo para conferência espacial.',
   },
   {
     num: '05.',
@@ -93,13 +93,13 @@ const WORKFLOW_STEPS = [
     step: '01.',
     title: 'Estruture o contrato',
     detail:
-      'Cadastre a obra, defina núcleos, equipes e importe ou lance os itens da planilha orçamentária.',
+      'Cadastre a obra, defina núcleos, equipes e importe a planilha orçamentária via Excel (.xlsx) ou CSV em segundos.',
   },
   {
     step: '02.',
     title: 'Aponte a produção em campo',
     detail:
-      'Registre quantitativos executados, efetivo, condições climáticas e evidências fotográficas mesmo sem internet.',
+      'Registre quantitativos, fotos, GPS, efetivo e RNCs (Antes × Depois) com cache offline e sincronização automática.',
   },
   {
     step: '03.',

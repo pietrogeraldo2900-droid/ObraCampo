@@ -14,7 +14,9 @@ import {
   INITIAL_WORKSPACE_STATE,
   createDefaultCatalogsForNewProject,
 } from '../data/initialData.ts';
+import { generatePlannedCurve } from '../utils/calculations.ts';
 import type {
+  CatalogRenameBatch,
   DailyLogEntry,
   FieldWorkspaceState,
   MeasurementBulletin,
@@ -33,6 +35,15 @@ import type {
 } from '../types/field.ts';
 
 export const DEFAULT_PROJECT_ID = 'proj-principal';
+
+export class DomainError extends Error {
+  statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = 'DomainError';
+    this.statusCode = statusCode;
+  }
+}
 
 export async function getOrCreateUser(uid: string, email: string, displayName?: string) {
   try {
@@ -246,12 +257,10 @@ export async function createProjectForUser(
   try {
     await getOrCreateUser(uid, email, displayName);
     const projectKey = `proj-${Date.now().toString(36)}`;
-    const defaultCurve: PlannedCurvePoint[] = [
-      { semana: 'Mês 1', dataLimite: cfg.dataInicio, previstoPct: 15 },
-      { semana: 'Mês 2', dataLimite: cfg.dataInicio, previstoPct: 35 },
-      { semana: 'Mês 3', dataLimite: cfg.dataPrevistaFim, previstoPct: 65 },
-      { semana: 'Conclusão', dataLimite: cfg.dataPrevistaFim, previstoPct: 100 },
-    ];
+    const defaultCurve: PlannedCurvePoint[] = generatePlannedCurve(
+      cfg.dataInicio,
+      cfg.dataPrevistaFim
+    );
 
     await db.insert(projects).values({
       projectKey,
@@ -292,37 +301,46 @@ export async function createProjectForUser(
 
 export async function deleteProjectForUser(uid: string, projectKey: string): Promise<void> {
   try {
-    const existing = await db
-      .select({ projectKey: projects.projectKey })
-      .from(projects)
-      .where(eq(projects.userUid, uid));
+    await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ projectKey: projects.projectKey })
+        .from(projects)
+        .where(eq(projects.userUid, uid));
 
-    if (existing.length <= 1) {
-      throw new Error('Mantenha pelo menos uma obra ativa na conta.');
-    }
+      if (existing.length <= 1) {
+        throw new DomainError(400, 'Mantenha pelo menos uma obra ativa na conta.');
+      }
 
-    await db
-      .delete(dailyLogs)
-      .where(and(eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectKey)));
-    await db
-      .delete(rncs)
-      .where(and(eq(rncs.userUid, uid), eq(rncs.projectId, projectKey)));
-    await db
-      .delete(services)
-      .where(and(eq(services.userUid, uid), eq(services.projectId, projectKey)));
-    await db
-      .delete(measurementBulletins)
-      .where(
-        and(eq(measurementBulletins.userUid, uid), eq(measurementBulletins.projectId, projectKey))
-      );
-    await db
-      .delete(chatMessages)
-      .where(and(eq(chatMessages.userUid, uid), eq(chatMessages.projectId, projectKey)));
-    await db
-      .delete(projects)
-      .where(and(eq(projects.userUid, uid), eq(projects.projectKey, projectKey)));
+      if (!existing.some((p) => p.projectKey === projectKey)) {
+        throw new DomainError(404, 'Obra não encontrada na conta.');
+      }
+
+      await tx
+        .delete(dailyLogs)
+        .where(and(eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectKey)));
+      await tx
+        .delete(rncs)
+        .where(and(eq(rncs.userUid, uid), eq(rncs.projectId, projectKey)));
+      await tx
+        .delete(services)
+        .where(and(eq(services.userUid, uid), eq(services.projectId, projectKey)));
+      await tx
+        .delete(measurementBulletins)
+        .where(
+          and(
+            eq(measurementBulletins.userUid, uid),
+            eq(measurementBulletins.projectId, projectKey)
+          )
+        );
+      await tx
+        .delete(chatMessages)
+        .where(and(eq(chatMessages.userUid, uid), eq(chatMessages.projectId, projectKey)));
+      await tx
+        .delete(projects)
+        .where(and(eq(projects.userUid, uid), eq(projects.projectKey, projectKey)));
+    });
   } catch (error) {
-    if (error instanceof Error && error.message.includes('pelo menos uma obra')) {
+    if (error instanceof DomainError) {
       throw error;
     }
     console.error('Failed to delete project:', error);
@@ -458,6 +476,10 @@ export async function getUserWorkspace(
         statusConferencia: l.statusConferencia as VerificationStatus,
         boletimFechadoId: l.boletimFechadoId ?? undefined,
         boletimFechadoCodigo: l.boletimFechadoCodigo ?? undefined,
+        fotoUrl: l.fotoUrl ?? undefined,
+        fotoLegenda: l.fotoLegenda ?? undefined,
+        latitude: l.latitude ?? undefined,
+        longitude: l.longitude ?? undefined,
       })),
       rncs: rncRows.map((r) => ({
         id: r.id,
@@ -477,6 +499,8 @@ export async function getUserWorkspace(
         dataEncerramento: r.dataEncerramento ?? undefined,
         fotoUrl: r.fotoUrl ?? undefined,
         fotoLegenda: r.fotoLegenda ?? undefined,
+        fotoCorrecaoUrl: r.fotoCorrecaoUrl ?? undefined,
+        fotoCorrecaoLegenda: r.fotoCorrecaoLegenda ?? undefined,
         latitude: r.latitude ?? undefined,
         longitude: r.longitude ?? undefined,
       })),
@@ -540,19 +564,144 @@ export async function updateProjectConfigForUser(
 export async function updateProjectCatalogsForUser(
   uid: string,
   projectId: string,
-  catalogs: ProjectCatalogs
+  catalogs: ProjectCatalogs,
+  renames?: CatalogRenameBatch
+): Promise<void> {
+  try {
+    await db.transaction(async (tx) => {
+      await tx
+        .update(projects)
+        .set({
+          catalogsJson: JSON.stringify(catalogs),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(projects.userUid, uid), eq(projects.projectKey, projectId)));
+
+      if (renames?.nucleo && renames.nucleo.from !== renames.nucleo.to) {
+        const { from, to } = renames.nucleo;
+        await tx
+          .update(services)
+          .set({ nucleo: to })
+          .where(
+            and(
+              eq(services.userUid, uid),
+              eq(services.projectId, projectId),
+              eq(services.nucleo, from)
+            )
+          );
+        await tx
+          .update(dailyLogs)
+          .set({ nucleo: to })
+          .where(
+            and(
+              eq(dailyLogs.userUid, uid),
+              eq(dailyLogs.projectId, projectId),
+              eq(dailyLogs.nucleo, from)
+            )
+          );
+        await tx
+          .update(rncs)
+          .set({ nucleo: to })
+          .where(
+            and(
+              eq(rncs.userUid, uid),
+              eq(rncs.projectId, projectId),
+              eq(rncs.nucleo, from)
+            )
+          );
+      }
+
+      if (renames?.equipe && renames.equipe.from !== renames.equipe.to) {
+        const { from, to } = renames.equipe;
+        await tx
+          .update(dailyLogs)
+          .set({ equipe: to })
+          .where(
+            and(
+              eq(dailyLogs.userUid, uid),
+              eq(dailyLogs.projectId, projectId),
+              eq(dailyLogs.equipe, from)
+            )
+          );
+        await tx
+          .update(rncs)
+          .set({ equipeResponsavel: to })
+          .where(
+            and(
+              eq(rncs.userUid, uid),
+              eq(rncs.projectId, projectId),
+              eq(rncs.equipeResponsavel, from)
+            )
+          );
+      }
+    });
+  } catch (error) {
+    console.error('Failed to update project catalogs:', error);
+    throw new Error('Não foi possível salvar os cadastros da obra.', { cause: error });
+  }
+}
+
+export async function updateProjectPlannedCurveForUser(
+  uid: string,
+  projectId: string,
+  plannedCurve: PlannedCurvePoint[]
 ): Promise<void> {
   try {
     await db
       .update(projects)
       .set({
-        catalogsJson: JSON.stringify(catalogs),
+        plannedCurveJson: JSON.stringify(plannedCurve),
         updatedAt: new Date(),
       })
       .where(and(eq(projects.userUid, uid), eq(projects.projectKey, projectId)));
   } catch (error) {
-    console.error('Failed to update project catalogs:', error);
-    throw new Error('Não foi possível salvar os cadastros da obra.', { cause: error });
+    console.error('Failed to update planned curve:', error);
+    throw new Error('Não foi possível salvar a Curva S da obra.', { cause: error });
+  }
+}
+
+export async function batchUpsertServicesForUser(
+  uid: string,
+  projectId: string,
+  items: ServiceItem[]
+): Promise<number> {
+  if (items.length === 0) return 0;
+  try {
+    await db.transaction(async (tx) => {
+      for (const item of items) {
+        await tx
+          .insert(services)
+          .values({
+            id: item.id,
+            userUid: uid,
+            projectId,
+            codigo: item.codigo,
+            nucleo: item.nucleo,
+            descricao: item.descricao,
+            unidade: item.unidade,
+            qtdContratada: item.qtdContratada,
+            precoUnitario: item.precoUnitario,
+            categoria: item.categoria,
+          })
+          .onConflictDoUpdate({
+            target: services.id,
+            set: {
+              codigo: item.codigo,
+              nucleo: item.nucleo,
+              descricao: item.descricao,
+              unidade: item.unidade,
+              qtdContratada: item.qtdContratada,
+              precoUnitario: item.precoUnitario,
+              categoria: item.categoria,
+            },
+            setWhere: and(eq(services.userUid, uid), eq(services.projectId, projectId)),
+          });
+      }
+    });
+    return items.length;
+  } catch (error) {
+    console.error('Failed to batch import services:', error);
+    throw new Error('Não foi possível importar os itens da planilha.', { cause: error });
   }
 }
 
@@ -601,10 +750,33 @@ export async function deleteServiceForUser(
   id: string
 ): Promise<void> {
   try {
-    await db
-      .delete(services)
-      .where(and(eq(services.id, id), eq(services.userUid, uid), eq(services.projectId, projectId)));
+    await db.transaction(async (tx) => {
+      const linkedLogs = await tx
+        .select({ id: dailyLogs.id })
+        .from(dailyLogs)
+        .where(
+          and(
+            eq(dailyLogs.userUid, uid),
+            eq(dailyLogs.projectId, projectId),
+            eq(dailyLogs.servicoId, id)
+          )
+        );
+
+      if (linkedLogs.length > 0) {
+        throw new DomainError(
+          409,
+          `Não é possível excluir este serviço: existem ${linkedLogs.length} apontamento(s) vinculado(s) no Diário de Obra.`
+        );
+      }
+
+      await tx
+        .delete(services)
+        .where(and(eq(services.id, id), eq(services.userUid, uid), eq(services.projectId, projectId)));
+    });
   } catch (error) {
+    if (error instanceof DomainError) {
+      throw error;
+    }
     console.error('Failed to delete service:', error);
     throw new Error('Não foi possível excluir o item da planilha.', { cause: error });
   }
@@ -616,27 +788,31 @@ export async function upsertDailyLogForUser(
   entry: DailyLogEntry
 ): Promise<void> {
   try {
-    await db
-      .insert(dailyLogs)
-      .values({
-        id: entry.id,
-        userUid: uid,
-        projectId,
-        data: entry.data,
-        nucleo: entry.nucleo,
-        equipe: entry.equipe,
-        servicoId: entry.servicoId,
-        quantidadeExecutada: entry.quantidadeExecutada,
-        efetivo: entry.efetivo,
-        clima: entry.clima,
-        observacoes: entry.observacoes,
-        statusConferencia: entry.statusConferencia,
-        boletimFechadoId: entry.boletimFechadoId ?? null,
-        boletimFechadoCodigo: entry.boletimFechadoCodigo ?? null,
-      })
-      .onConflictDoUpdate({
-        target: dailyLogs.id,
-        set: {
+    await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: dailyLogs.id, boletimFechadoId: dailyLogs.boletimFechadoId })
+        .from(dailyLogs)
+        .where(
+          and(
+            eq(dailyLogs.id, entry.id),
+            eq(dailyLogs.userUid, uid),
+            eq(dailyLogs.projectId, projectId)
+          )
+        );
+
+      if (existing.length > 0 && existing[0].boletimFechadoId) {
+        throw new DomainError(
+          409,
+          'Este apontamento pertence a um boletim de medição já fechado e está bloqueado para edição.'
+        );
+      }
+
+      await tx
+        .insert(dailyLogs)
+        .values({
+          id: entry.id,
+          userUid: uid,
+          projectId,
           data: entry.data,
           nucleo: entry.nucleo,
           equipe: entry.equipe,
@@ -646,12 +822,41 @@ export async function upsertDailyLogForUser(
           clima: entry.clima,
           observacoes: entry.observacoes,
           statusConferencia: entry.statusConferencia,
-          boletimFechadoId: entry.boletimFechadoId ?? null,
-          boletimFechadoCodigo: entry.boletimFechadoCodigo ?? null,
-        },
-        setWhere: and(eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectId)),
-      });
+          boletimFechadoId: null,
+          boletimFechadoCodigo: null,
+          fotoUrl: entry.fotoUrl ?? null,
+          fotoLegenda: entry.fotoLegenda ?? null,
+          latitude: entry.latitude ?? null,
+          longitude: entry.longitude ?? null,
+        })
+        .onConflictDoUpdate({
+          target: dailyLogs.id,
+          set: {
+            data: entry.data,
+            nucleo: entry.nucleo,
+            equipe: entry.equipe,
+            servicoId: entry.servicoId,
+            quantidadeExecutada: entry.quantidadeExecutada,
+            efetivo: entry.efetivo,
+            clima: entry.clima,
+            observacoes: entry.observacoes,
+            statusConferencia: entry.statusConferencia,
+            fotoUrl: entry.fotoUrl ?? null,
+            fotoLegenda: entry.fotoLegenda ?? null,
+            latitude: entry.latitude ?? null,
+            longitude: entry.longitude ?? null,
+          },
+          setWhere: and(
+            eq(dailyLogs.userUid, uid),
+            eq(dailyLogs.projectId, projectId),
+            isNull(dailyLogs.boletimFechadoId)
+          ),
+        });
+    });
   } catch (error) {
+    if (error instanceof DomainError) {
+      throw error;
+    }
     console.error('Failed to upsert daily log:', error);
     throw new Error('Não foi possível salvar o apontamento diário.', { cause: error });
   }
@@ -663,12 +868,36 @@ export async function deleteDailyLogForUser(
   id: string
 ): Promise<void> {
   try {
-    await db
-      .delete(dailyLogs)
-      .where(
-        and(eq(dailyLogs.id, id), eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectId))
-      );
+    await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: dailyLogs.id, boletimFechadoId: dailyLogs.boletimFechadoId })
+        .from(dailyLogs)
+        .where(
+          and(eq(dailyLogs.id, id), eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectId))
+        );
+
+      if (existing.length > 0 && existing[0].boletimFechadoId) {
+        throw new DomainError(
+          409,
+          'Este apontamento pertence a um boletim de medição já fechado e não pode ser excluído.'
+        );
+      }
+
+      await tx
+        .delete(dailyLogs)
+        .where(
+          and(
+            eq(dailyLogs.id, id),
+            eq(dailyLogs.userUid, uid),
+            eq(dailyLogs.projectId, projectId),
+            isNull(dailyLogs.boletimFechadoId)
+          )
+        );
+    });
   } catch (error) {
+    if (error instanceof DomainError) {
+      throw error;
+    }
     console.error('Failed to delete daily log:', error);
     throw new Error('Não foi possível excluir o apontamento.', { cause: error });
   }
@@ -702,6 +931,8 @@ export async function upsertRncForUser(
         dataEncerramento: record.dataEncerramento ?? null,
         fotoUrl: record.fotoUrl ?? null,
         fotoLegenda: record.fotoLegenda ?? null,
+        fotoCorrecaoUrl: record.fotoCorrecaoUrl ?? null,
+        fotoCorrecaoLegenda: record.fotoCorrecaoLegenda ?? null,
         latitude: record.latitude ?? null,
         longitude: record.longitude ?? null,
       })
@@ -724,6 +955,8 @@ export async function upsertRncForUser(
           dataEncerramento: record.dataEncerramento ?? null,
           fotoUrl: record.fotoUrl ?? null,
           fotoLegenda: record.fotoLegenda ?? null,
+          fotoCorrecaoUrl: record.fotoCorrecaoUrl ?? null,
+          fotoCorrecaoLegenda: record.fotoCorrecaoLegenda ?? null,
           latitude: record.latitude ?? null,
           longitude: record.longitude ?? null,
         },
@@ -753,46 +986,131 @@ export async function deleteRncForUser(
 export async function closeMeasurementBulletinForUser(
   uid: string,
   projectId: string,
-  bulletin: MeasurementBulletin,
+  bulletinInput: Pick<
+    MeasurementBulletin,
+    'id' | 'codigo' | 'periodoLabel' | 'dataFechamento' | 'observacoes'
+  >,
   proximoBoletim: string
-): Promise<void> {
+): Promise<MeasurementBulletin> {
   try {
-    await db.insert(measurementBulletins).values({
-      id: bulletin.id,
-      userUid: uid,
-      projectId,
-      codigo: bulletin.codigo,
-      periodoLabel: bulletin.periodoLabel,
-      dataFechamento: bulletin.dataFechamento,
-      observacoes: bulletin.observacoes,
-      valorAnterior: bulletin.valorAnterior,
-      valorPeriodo: bulletin.valorPeriodo,
-      valorAcumulado: bulletin.valorAcumulado,
-      snapshotJson: JSON.stringify(bulletin.itensSnapshot),
+    return await db.transaction(async (tx) => {
+      const [serviceRows, logRows] = await Promise.all([
+        tx
+          .select()
+          .from(services)
+          .where(and(eq(services.userUid, uid), eq(services.projectId, projectId)))
+          .orderBy(asc(services.codigo)),
+        tx
+          .select()
+          .from(dailyLogs)
+          .where(and(eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectId))),
+      ]);
+
+      const openLogs = logRows.filter((l) => !l.boletimFechadoId);
+      if (openLogs.length === 0) {
+        throw new DomainError(
+          400,
+          'Não existem apontamentos em aberto para encerrar um novo boletim de medição.'
+        );
+      }
+
+      let valorAnterior = 0;
+      let valorPeriodo = 0;
+      let valorAcumulado = 0;
+      const itensSnapshot: MeasurementBulletinItemSnapshot[] = [];
+
+      for (const srv of serviceRows) {
+        const srvLogs = logRows.filter((l) => l.servicoId === srv.id);
+        const qtdAnterior = srvLogs
+          .filter((l) => Boolean(l.boletimFechadoId))
+          .reduce((acc, l) => acc + l.quantidadeExecutada, 0);
+        const qtdPeriodo = srvLogs
+          .filter((l) => !l.boletimFechadoId)
+          .reduce((acc, l) => acc + l.quantidadeExecutada, 0);
+        const qtdAcumulada = qtdAnterior + qtdPeriodo;
+
+        const vAnt = qtdAnterior * srv.precoUnitario;
+        const vPer = qtdPeriodo * srv.precoUnitario;
+        const vAcum = qtdAcumulada * srv.precoUnitario;
+
+        valorAnterior += vAnt;
+        valorPeriodo += vPer;
+        valorAcumulado += vAcum;
+
+        if (qtdPeriodo > 0 || qtdAcumulada > 0) {
+          itensSnapshot.push({
+            servicoId: srv.id,
+            codigo: srv.codigo,
+            descricao: srv.descricao,
+            unidade: srv.unidade,
+            nucleo: srv.nucleo,
+            qtdContratada: srv.qtdContratada,
+            precoUnitario: srv.precoUnitario,
+            qtdAnterior: Number(qtdAnterior.toFixed(4)),
+            qtdPeriodo: Number(qtdPeriodo.toFixed(4)),
+            qtdAcumulada: Number(qtdAcumulada.toFixed(4)),
+            valorPeriodo: Number(vPer.toFixed(2)),
+            valorAcumulado: Number(vAcum.toFixed(2)),
+          });
+        }
+      }
+
+      const authoritativeBulletin: MeasurementBulletin = {
+        id: bulletinInput.id,
+        codigo: bulletinInput.codigo,
+        periodoLabel: bulletinInput.periodoLabel,
+        dataFechamento: bulletinInput.dataFechamento,
+        observacoes:
+          bulletinInput.observacoes ||
+          `Fechamento consolidado de ${openLogs.length} apontamento(s) do período.`,
+        valorAnterior: Number(valorAnterior.toFixed(2)),
+        valorPeriodo: Number(valorPeriodo.toFixed(2)),
+        valorAcumulado: Number(valorAcumulado.toFixed(2)),
+        itensSnapshot,
+      };
+
+      await tx.insert(measurementBulletins).values({
+        id: authoritativeBulletin.id,
+        userUid: uid,
+        projectId,
+        codigo: authoritativeBulletin.codigo,
+        periodoLabel: authoritativeBulletin.periodoLabel,
+        dataFechamento: authoritativeBulletin.dataFechamento,
+        observacoes: authoritativeBulletin.observacoes,
+        valorAnterior: authoritativeBulletin.valorAnterior,
+        valorPeriodo: authoritativeBulletin.valorPeriodo,
+        valorAcumulado: authoritativeBulletin.valorAcumulado,
+        snapshotJson: JSON.stringify(authoritativeBulletin.itensSnapshot),
+      });
+
+      await tx
+        .update(dailyLogs)
+        .set({
+          boletimFechadoId: authoritativeBulletin.id,
+          boletimFechadoCodigo: authoritativeBulletin.codigo,
+        })
+        .where(
+          and(
+            eq(dailyLogs.userUid, uid),
+            eq(dailyLogs.projectId, projectId),
+            isNull(dailyLogs.boletimFechadoId)
+          )
+        );
+
+      await tx
+        .update(projects)
+        .set({
+          boletimAtual: proximoBoletim,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(projects.userUid, uid), eq(projects.projectKey, projectId)));
+
+      return authoritativeBulletin;
     });
-
-    await db
-      .update(dailyLogs)
-      .set({
-        boletimFechadoId: bulletin.id,
-        boletimFechadoCodigo: bulletin.codigo,
-      })
-      .where(
-        and(
-          eq(dailyLogs.userUid, uid),
-          eq(dailyLogs.projectId, projectId),
-          isNull(dailyLogs.boletimFechadoId)
-        )
-      );
-
-    await db
-      .update(projects)
-      .set({
-        boletimAtual: proximoBoletim,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(projects.userUid, uid), eq(projects.projectKey, projectId)));
   } catch (error) {
+    if (error instanceof DomainError) {
+      throw error;
+    }
     console.error('Failed to close measurement bulletin:', error);
     throw new Error('Não foi possível fechar o boletim de medição.', { cause: error });
   }
@@ -804,43 +1122,31 @@ export async function replaceFullWorkspaceForUser(
   nextState: FieldWorkspaceState
 ): Promise<void> {
   try {
-    await db
-      .delete(dailyLogs)
-      .where(and(eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectId)));
-    await db.delete(rncs).where(and(eq(rncs.userUid, uid), eq(rncs.projectId, projectId)));
-    await db
-      .delete(services)
-      .where(and(eq(services.userUid, uid), eq(services.projectId, projectId)));
-    await db
-      .delete(measurementBulletins)
-      .where(
-        and(eq(measurementBulletins.userUid, uid), eq(measurementBulletins.projectId, projectId))
-      );
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(dailyLogs)
+        .where(and(eq(dailyLogs.userUid, uid), eq(dailyLogs.projectId, projectId)));
+      await tx.delete(rncs).where(and(eq(rncs.userUid, uid), eq(rncs.projectId, projectId)));
+      await tx
+        .delete(services)
+        .where(and(eq(services.userUid, uid), eq(services.projectId, projectId)));
+      await tx
+        .delete(measurementBulletins)
+        .where(
+          and(eq(measurementBulletins.userUid, uid), eq(measurementBulletins.projectId, projectId))
+        );
 
-    const cfg = nextState.config;
-    await db
-      .insert(projects)
-      .values({
-        projectKey: projectId,
-        userUid: uid,
-        nomeObra: cfg.nomeObra,
-        numeroContrato: cfg.numeroContrato,
-        contratante: cfg.contratante,
-        localizacao: cfg.localizacao,
-        responsavelTecnico: cfg.responsavelTecnico,
-        cargoResponsavel: cfg.cargoResponsavel,
-        registroConselho: cfg.registroConselho,
-        boletimAtual: cfg.boletimAtual,
-        dataInicio: cfg.dataInicio,
-        dataPrevistaFim: cfg.dataPrevistaFim,
-        latitude: cfg.latitude ?? null,
-        longitude: cfg.longitude ?? null,
-        plannedCurveJson: JSON.stringify(nextState.plannedCurve),
-        catalogsJson: JSON.stringify(nextState.catalogs ?? DEFAULT_PROJECT_CATALOGS),
-      })
-      .onConflictDoUpdate({
-        target: [projects.userUid, projects.projectKey],
-        set: {
+      const cfg = nextState.config;
+      const curveToSave =
+        Array.isArray(nextState.plannedCurve) && nextState.plannedCurve.length > 0
+          ? nextState.plannedCurve
+          : generatePlannedCurve(cfg.dataInicio, cfg.dataPrevistaFim);
+
+      await tx
+        .insert(projects)
+        .values({
+          projectKey: projectId,
+          userUid: uid,
           nomeObra: cfg.nomeObra,
           numeroContrato: cfg.numeroContrato,
           contratante: cfg.contratante,
@@ -853,114 +1159,139 @@ export async function replaceFullWorkspaceForUser(
           dataPrevistaFim: cfg.dataPrevistaFim,
           latitude: cfg.latitude ?? null,
           longitude: cfg.longitude ?? null,
-          plannedCurveJson: JSON.stringify(nextState.plannedCurve),
+          plannedCurveJson: JSON.stringify(curveToSave),
           catalogsJson: JSON.stringify(nextState.catalogs ?? DEFAULT_PROJECT_CATALOGS),
-          updatedAt: new Date(),
-        },
-      });
+        })
+        .onConflictDoUpdate({
+          target: [projects.userUid, projects.projectKey],
+          set: {
+            nomeObra: cfg.nomeObra,
+            numeroContrato: cfg.numeroContrato,
+            contratante: cfg.contratante,
+            localizacao: cfg.localizacao,
+            responsavelTecnico: cfg.responsavelTecnico,
+            cargoResponsavel: cfg.cargoResponsavel,
+            registroConselho: cfg.registroConselho,
+            boletimAtual: cfg.boletimAtual,
+            dataInicio: cfg.dataInicio,
+            dataPrevistaFim: cfg.dataPrevistaFim,
+            latitude: cfg.latitude ?? null,
+            longitude: cfg.longitude ?? null,
+            plannedCurveJson: JSON.stringify(curveToSave),
+            catalogsJson: JSON.stringify(nextState.catalogs ?? DEFAULT_PROJECT_CATALOGS),
+            updatedAt: new Date(),
+          },
+        });
 
-    const uidPrefix = `${uid.slice(0, 8)}-${Date.now().toString(36)}`;
-    const idMap = new Map<string, string>();
-    const bulletinIdMap = new Map<string, string>();
+      const uidPrefix = `${uid.slice(0, 8)}-${Date.now().toString(36)}`;
+      const idMap = new Map<string, string>();
+      const bulletinIdMap = new Map<string, string>();
 
-    if (nextState.services.length > 0) {
-      await db.insert(services).values(
-        nextState.services.map((s, idx) => {
-          const newId = `${uidPrefix}-s${idx}`;
-          idMap.set(s.id, newId);
-          return {
-            id: newId,
+      if (nextState.services.length > 0) {
+        await tx.insert(services).values(
+          nextState.services.map((s, idx) => {
+            const newId = `${uidPrefix}-s${idx}`;
+            idMap.set(s.id, newId);
+            return {
+              id: newId,
+              userUid: uid,
+              projectId,
+              codigo: s.codigo,
+              nucleo: s.nucleo,
+              descricao: s.descricao,
+              unidade: s.unidade,
+              qtdContratada: s.qtdContratada,
+              precoUnitario: s.precoUnitario,
+              categoria: s.categoria,
+            };
+          })
+        );
+      }
+
+      const incomingBulletins = Array.isArray(nextState.bulletins) ? nextState.bulletins : [];
+      if (incomingBulletins.length > 0) {
+        await tx.insert(measurementBulletins).values(
+          incomingBulletins.map((b, idx) => {
+            const newId = `${uidPrefix}-b${idx}`;
+            bulletinIdMap.set(b.id, newId);
+            const mappedItems = (b.itensSnapshot ?? []).map((item) => ({
+              ...item,
+              servicoId: idMap.get(item.servicoId) ?? item.servicoId,
+            }));
+            return {
+              id: newId,
+              userUid: uid,
+              projectId,
+              codigo: b.codigo,
+              periodoLabel: b.periodoLabel,
+              dataFechamento: b.dataFechamento,
+              observacoes: b.observacoes,
+              valorAnterior: b.valorAnterior,
+              valorPeriodo: b.valorPeriodo,
+              valorAcumulado: b.valorAcumulado,
+              snapshotJson: JSON.stringify(mappedItems),
+            };
+          })
+        );
+      }
+
+      if (nextState.logs.length > 0) {
+        await tx.insert(dailyLogs).values(
+          nextState.logs.map((l, idx) => ({
+            id: `${uidPrefix}-l${idx}`,
             userUid: uid,
             projectId,
-            codigo: s.codigo,
-            nucleo: s.nucleo,
-            descricao: s.descricao,
-            unidade: s.unidade,
-            qtdContratada: s.qtdContratada,
-            precoUnitario: s.precoUnitario,
-            categoria: s.categoria,
-          };
-        })
-      );
-    }
+            data: l.data,
+            nucleo: l.nucleo,
+            equipe: l.equipe,
+            servicoId: idMap.get(l.servicoId) ?? l.servicoId,
+            quantidadeExecutada: l.quantidadeExecutada,
+            efetivo: l.efetivo,
+            clima: l.clima,
+            observacoes: l.observacoes,
+            statusConferencia: l.statusConferencia,
+            boletimFechadoId: l.boletimFechadoId
+              ? bulletinIdMap.get(l.boletimFechadoId) ?? l.boletimFechadoId
+              : null,
+            boletimFechadoCodigo: l.boletimFechadoCodigo ?? null,
+            fotoUrl: l.fotoUrl ?? null,
+            fotoLegenda: l.fotoLegenda ?? null,
+            latitude: l.latitude ?? null,
+            longitude: l.longitude ?? null,
+          }))
+        );
+      }
 
-    const incomingBulletins = Array.isArray(nextState.bulletins) ? nextState.bulletins : [];
-    if (incomingBulletins.length > 0) {
-      await db.insert(measurementBulletins).values(
-        incomingBulletins.map((b, idx) => {
-          const newId = `${uidPrefix}-b${idx}`;
-          bulletinIdMap.set(b.id, newId);
-          const mappedItems = (b.itensSnapshot ?? []).map((item) => ({
-            ...item,
-            servicoId: idMap.get(item.servicoId) ?? item.servicoId,
-          }));
-          return {
-            id: newId,
+      if (nextState.rncs.length > 0) {
+        await tx.insert(rncs).values(
+          nextState.rncs.map((r, idx) => ({
+            id: `${uidPrefix}-r${idx}`,
             userUid: uid,
             projectId,
-            codigo: b.codigo,
-            periodoLabel: b.periodoLabel,
-            dataFechamento: b.dataFechamento,
-            observacoes: b.observacoes,
-            valorAnterior: b.valorAnterior,
-            valorPeriodo: b.valorPeriodo,
-            valorAcumulado: b.valorAcumulado,
-            snapshotJson: JSON.stringify(mappedItems),
-          };
-        })
-      );
-    }
-
-    if (nextState.logs.length > 0) {
-      await db.insert(dailyLogs).values(
-        nextState.logs.map((l, idx) => ({
-          id: `${uidPrefix}-l${idx}`,
-          userUid: uid,
-          projectId,
-          data: l.data,
-          nucleo: l.nucleo,
-          equipe: l.equipe,
-          servicoId: idMap.get(l.servicoId) ?? l.servicoId,
-          quantidadeExecutada: l.quantidadeExecutada,
-          efetivo: l.efetivo,
-          clima: l.clima,
-          observacoes: l.observacoes,
-          statusConferencia: l.statusConferencia,
-          boletimFechadoId: l.boletimFechadoId
-            ? bulletinIdMap.get(l.boletimFechadoId) ?? l.boletimFechadoId
-            : null,
-          boletimFechadoCodigo: l.boletimFechadoCodigo ?? null,
-        }))
-      );
-    }
-
-    if (nextState.rncs.length > 0) {
-      await db.insert(rncs).values(
-        nextState.rncs.map((r, idx) => ({
-          id: `${uidPrefix}-r${idx}`,
-          userUid: uid,
-          projectId,
-          codigo: r.codigo,
-          dataRegistro: r.dataRegistro,
-          nucleo: r.nucleo,
-          localExato: r.localExato,
-          equipeResponsavel: r.equipeResponsavel,
-          categoria: r.categoria,
-          normaReferencia: r.normaReferencia,
-          severidade: r.severidade,
-          status: r.status,
-          descricao: r.descricao,
-          acaoCorretiva: r.acaoCorretiva,
-          responsavelAcao: r.responsavelAcao,
-          prazo: r.prazo,
-          dataEncerramento: r.dataEncerramento ?? null,
-          fotoUrl: r.fotoUrl ?? null,
-          fotoLegenda: r.fotoLegenda ?? null,
-          latitude: r.latitude ?? null,
-          longitude: r.longitude ?? null,
-        }))
-      );
-    }
+            codigo: r.codigo,
+            dataRegistro: r.dataRegistro,
+            nucleo: r.nucleo,
+            localExato: r.localExato,
+            equipeResponsavel: r.equipeResponsavel,
+            categoria: r.categoria,
+            normaReferencia: r.normaReferencia,
+            severidade: r.severidade,
+            status: r.status,
+            descricao: r.descricao,
+            acaoCorretiva: r.acaoCorretiva,
+            responsavelAcao: r.responsavelAcao,
+            prazo: r.prazo,
+            dataEncerramento: r.dataEncerramento ?? null,
+            fotoUrl: r.fotoUrl ?? null,
+            fotoLegenda: r.fotoLegenda ?? null,
+            fotoCorrecaoUrl: r.fotoCorrecaoUrl ?? null,
+            fotoCorrecaoLegenda: r.fotoCorrecaoLegenda ?? null,
+            latitude: r.latitude ?? null,
+            longitude: r.longitude ?? null,
+          }))
+        );
+      }
+    });
   } catch (error) {
     console.error('Failed to replace workspace:', error);
     throw new Error('Não foi possível importar ou restaurar os dados.', { cause: error });

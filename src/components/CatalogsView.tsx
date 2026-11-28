@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CatalogRenameBatch,
   EquipeCatalogItem,
   FieldWorkspaceState,
   NucleoCatalogItem,
@@ -25,7 +26,7 @@ import {
 
 interface CatalogsViewProps {
   state: FieldWorkspaceState;
-  onUpdateCatalogs: (catalogs: ProjectCatalogs) => void;
+  onUpdateCatalogs: (catalogs: ProjectCatalogs, renames?: CatalogRenameBatch) => void;
 }
 
 type CatalogTab = 'nucleos' | 'equipes' | 'normas' | 'itens';
@@ -115,6 +116,7 @@ export function CatalogsView({ state, onUpdateCatalogs }: CatalogsViewProps) {
     if (!trimmed) return;
 
     if (editingNucleoId) {
+      const previous = catalogs.nucleos.find((n) => n.id === editingNucleoId);
       const updated = catalogs.nucleos.map((n) =>
         n.id === editingNucleoId
           ? {
@@ -125,7 +127,11 @@ export function CatalogsView({ state, onUpdateCatalogs }: CatalogsViewProps) {
             }
           : n
       );
-      onUpdateCatalogs({ ...catalogs, nucleos: updated });
+      const renames: CatalogRenameBatch | undefined =
+        previous && previous.nome !== trimmed
+          ? { nucleo: { from: previous.nome, to: trimmed } }
+          : undefined;
+      onUpdateCatalogs({ ...catalogs, nucleos: updated }, renames);
     } else {
       const duplicate = catalogs.nucleos.some(
         (n) => n.nome.toLowerCase() === trimmed.toLowerCase()
@@ -180,6 +186,7 @@ export function CatalogsView({ state, onUpdateCatalogs }: CatalogsViewProps) {
     if (!trimmed) return;
 
     if (editingEquipeId) {
+      const previous = catalogs.equipes.find((eq) => eq.id === editingEquipeId);
       const updated = catalogs.equipes.map((eq) =>
         eq.id === editingEquipeId
           ? {
@@ -191,7 +198,11 @@ export function CatalogsView({ state, onUpdateCatalogs }: CatalogsViewProps) {
             }
           : eq
       );
-      onUpdateCatalogs({ ...catalogs, equipes: updated });
+      const renames: CatalogRenameBatch | undefined =
+        previous && previous.nome !== trimmed
+          ? { equipe: { from: previous.nome, to: trimmed } }
+          : undefined;
+      onUpdateCatalogs({ ...catalogs, equipes: updated }, renames);
     } else {
       const duplicate = catalogs.equipes.some(
         (eq) => eq.nome.toLowerCase() === trimmed.toLowerCase()

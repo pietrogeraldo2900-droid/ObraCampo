@@ -1,8 +1,10 @@
 import {
+  CatalogRenameBatch,
   ChatMessageItem,
   DailyLogEntry,
   FieldWorkspaceState,
   MeasurementBulletin,
+  PlannedCurvePoint,
   ProjectCatalogs,
   ProjectConfig,
   ProjectSummary,
@@ -88,13 +90,41 @@ export function saveCloudConfig(
 export function saveCloudCatalogs(
   token: string,
   projectId: string,
-  catalogs: ProjectCatalogs
+  catalogs: ProjectCatalogs,
+  renames?: CatalogRenameBatch
 ): Promise<{ ok: boolean }> {
   return apiRequest(withProjectQuery('/api/workspace/catalogs', projectId), {
     method: 'PUT',
     token,
-    body: JSON.stringify(catalogs),
+    body: JSON.stringify(renames ? { ...catalogs, renames } : catalogs),
   });
+}
+
+export function saveCloudPlannedCurve(
+  token: string,
+  projectId: string,
+  plannedCurve: PlannedCurvePoint[]
+): Promise<{ ok: boolean }> {
+  return apiRequest(withProjectQuery('/api/workspace/curve', projectId), {
+    method: 'PUT',
+    token,
+    body: JSON.stringify({ plannedCurve }),
+  });
+}
+
+export function saveCloudServicesBatch(
+  token: string,
+  projectId: string,
+  items: ServiceItem[]
+): Promise<{ ok: boolean; count: number }> {
+  return apiRequest<{ ok: boolean; count: number }>(
+    withProjectQuery('/api/workspace/services/batch', projectId),
+    {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ items }),
+    }
+  );
 }
 
 export function saveCloudService(
@@ -189,12 +219,15 @@ export function closeCloudBulletin(
   projectId: string,
   bulletin: MeasurementBulletin,
   proximoBoletim: string
-): Promise<{ ok: boolean }> {
-  return apiRequest(withProjectQuery('/api/workspace/bulletins', projectId), {
-    method: 'POST',
-    token,
-    body: JSON.stringify({ bulletin, proximoBoletim }),
-  });
+): Promise<{ ok: boolean; bulletin?: MeasurementBulletin }> {
+  return apiRequest<{ ok: boolean; bulletin?: MeasurementBulletin }>(
+    withProjectQuery('/api/workspace/bulletins', projectId),
+    {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ bulletin, proximoBoletim }),
+    }
+  );
 }
 
 export function replaceCloudWorkspace(

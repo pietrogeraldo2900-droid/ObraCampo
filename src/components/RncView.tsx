@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   Crosshair,
@@ -29,10 +30,15 @@ import {
 import { analyzeRncPhotoWithGemini } from '../lib/api';
 import { EvidenceImage } from './EvidenceImage';
 
+export type RncStatusFilterOption = 'Todas' | RncStatus | 'Vencidas';
+
 interface RncViewProps {
   rncs: RncRecord[];
   catalogs: ProjectCatalogs;
   authToken?: string | null;
+  initialStatusFilter?: RncStatusFilterOption;
+  initialSeverityFilter?: 'Todas' | RncSeverity;
+  filterNonce?: number;
   onAddRnc: (record: Omit<RncRecord, 'id' | 'codigo'>) => void;
   onUpdateRnc: (record: RncRecord) => void;
   onDeleteRnc: (id: string) => void;
@@ -91,10 +97,34 @@ async function resolveImageToDataUrl(src: string): Promise<string> {
   });
 }
 
+function getRncDeadlineMeta(rnc: RncRecord, todayIso: string): {
+  isOverdue: boolean;
+  isDueToday: boolean;
+  daysOverdue: number;
+} {
+  if (rnc.status === 'Encerrada' || !rnc.prazo) {
+    return { isOverdue: false, isDueToday: false, daysOverdue: 0 };
+  }
+  const dueMs = new Date(`${rnc.prazo}T00:00:00`).getTime();
+  const todayMs = new Date(`${todayIso}T00:00:00`).getTime();
+  if (!Number.isFinite(dueMs) || !Number.isFinite(todayMs)) {
+    return { isOverdue: false, isDueToday: false, daysOverdue: 0 };
+  }
+  const diffDays = Math.floor((todayMs - dueMs) / 86400000);
+  return {
+    isOverdue: diffDays > 0,
+    isDueToday: diffDays === 0,
+    daysOverdue: Math.max(0, diffDays),
+  };
+}
+
 export function RncView({
   rncs,
   catalogs,
   authToken,
+  initialStatusFilter,
+  initialSeverityFilter,
+  filterNonce,
   onAddRnc,
   onUpdateRnc,
   onDeleteRnc,
@@ -103,9 +133,20 @@ export function RncView({
   onOpenModal,
   onCloseModal,
 }: RncViewProps) {
-  const [statusFilter, setStatusFilter] = useState<'Todas' | RncStatus>('Todas');
-  const [severityFilter, setSeverityFilter] = useState<'Todas' | RncSeverity>('Todas');
+  const [statusFilter, setStatusFilter] = useState<RncStatusFilterOption>(
+    initialStatusFilter ?? 'Todas'
+  );
+  const [severityFilter, setSeverityFilter] = useState<'Todas' | RncSeverity>(
+    initialSeverityFilter ?? 'Todas'
+  );
   const [search, setSearch] = useState('');
+
+  useEffect(() => {
+    if (filterNonce === undefined || filterNonce === 0) return;
+    setStatusFilter(initialStatusFilter ?? 'Todas');
+    setSeverityFilter(initialSeverityFilter ?? 'Todas');
+    setSearch('');
+  }, [filterNonce, initialStatusFilter, initialSeverityFilter]);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [lightboxPhoto, setLightboxPhoto] = useState<{
     url: string;
@@ -137,14 +178,20 @@ export function RncView({
   });
   const [fotoUrl, setFotoUrl] = useState<string | undefined>(undefined);
   const [fotoLegenda, setFotoLegenda] = useState('');
+  const [fotoCorrecaoUrl, setFotoCorrecaoUrl] = useState<string | undefined>(undefined);
+  const [fotoCorrecaoLegenda, setFotoCorrecaoLegenda] = useState('');
   const [latitudeStr, setLatitudeStr] = useState('');
   const [longitudeStr, setLongitudeStr] = useState('');
   const [gpsBusy, setGpsBusy] = useState(false);
   const [photoLoading, setPhotoLoading] = useState(false);
+  const [afterPhotoLoading, setAfterPhotoLoading] = useState(false);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [formError, setFormError] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const afterFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const todayIso = new Date().toISOString().slice(0, 10);
 
   const counts = useMemo(() => {
     return {
@@ -152,14 +199,19 @@ export function RncView({
       abertas: rncs.filter((r) => r.status === 'Aberta').length,
       tratativa: rncs.filter((r) => r.status === 'Em Tratativa').length,
       encerradas: rncs.filter((r) => r.status === 'Encerrada').length,
+      vencidas: rncs.filter((r) => getRncDeadlineMeta(r, todayIso).isOverdue).length,
     };
-  }, [rncs]);
+  }, [rncs, todayIso]);
 
   const filteredRncs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return [...rncs]
       .filter((r) => {
-        if (statusFilter !== 'Todas' && r.status !== statusFilter) return false;
+        if (statusFilter === 'Vencidas') {
+          if (!getRncDeadlineMeta(r, todayIso).isOverdue) return false;
+        } else if (statusFilter !== 'Todas' && r.status !== statusFilter) {
+          return false;
+        }
         if (severityFilter !== 'Todas' && r.severidade !== severityFilter) return false;
         if (q) {
           const hay = [
@@ -178,7 +230,7 @@ export function RncView({
         return true;
       })
       .sort((a, b) => b.dataRegistro.localeCompare(a.dataRegistro));
-  }, [rncs, statusFilter, severityFilter, search]);
+  }, [rncs, statusFilter, severityFilter, search, todayIso]);
 
   const openCreateForm = () => {
     setEditingRnc(null);
@@ -199,6 +251,8 @@ export function RncView({
     setPrazo(due.toISOString().slice(0, 10));
     setFotoUrl(undefined);
     setFotoLegenda('');
+    setFotoCorrecaoUrl(undefined);
+    setFotoCorrecaoLegenda('');
     setLatitudeStr('');
     setLongitudeStr('');
     setAiNotice(null);
@@ -222,6 +276,8 @@ export function RncView({
     setPrazo(rnc.prazo);
     setFotoUrl(rnc.fotoUrl);
     setFotoLegenda(rnc.fotoLegenda ?? '');
+    setFotoCorrecaoUrl(rnc.fotoCorrecaoUrl);
+    setFotoCorrecaoLegenda(rnc.fotoCorrecaoLegenda ?? '');
     setLatitudeStr(typeof rnc.latitude === 'number' ? String(rnc.latitude) : '');
     setLongitudeStr(typeof rnc.longitude === 'number' ? String(rnc.longitude) : '');
     setAiNotice(null);
@@ -245,11 +301,37 @@ export function RncView({
       setFormError('Não foi possível processar a imagem selecionada. Tente outro arquivo JPG ou PNG.');
     } finally {
       setPhotoLoading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleAfterPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setAfterPhotoLoading(true);
+    setFormError('');
+    try {
+      const compressed = await compressImageToDataUrl(file);
+      setFotoCorrecaoUrl(compressed);
+      if (!fotoCorrecaoLegenda) {
+        setFotoCorrecaoLegenda(`Evidência da correção executada — ${formatDateBR(todayIso)}`);
+      }
+    } catch {
+      setFormError('Não foi possível processar a foto da correção. Tente outro arquivo JPG ou PNG.');
+    } finally {
+      setAfterPhotoLoading(false);
+      e.target.value = '';
     }
   };
 
   const handleAnalyzePhotoWithGemini = async () => {
     if (!fotoUrl || aiAnalyzing) return;
+    if (!authToken) {
+      setFormError(
+        'Entre com sua conta Google no menu lateral para utilizar o diagnóstico fotográfico automático.'
+      );
+      return;
+    }
     setAiAnalyzing(true);
     setFormError('');
     setAiNotice(null);
@@ -358,6 +440,8 @@ export function RncView({
           : undefined,
       fotoUrl,
       fotoLegenda: fotoUrl ? fotoLegenda.trim() || undefined : undefined,
+      fotoCorrecaoUrl,
+      fotoCorrecaoLegenda: fotoCorrecaoUrl ? fotoCorrecaoLegenda.trim() || undefined : undefined,
       latitude,
       longitude,
     };
@@ -466,6 +550,7 @@ export function RncView({
                 { id: 'Todas', label: `Todas (${counts.total})` },
                 { id: 'Aberta', label: `Abertas (${counts.abertas})` },
                 { id: 'Em Tratativa', label: `Em Tratativa (${counts.tratativa})` },
+                { id: 'Vencidas', label: `Prazo Vencido (${counts.vencidas})` },
                 { id: 'Encerrada', label: `Encerradas (${counts.encerradas})` },
               ] as const
             ).map((tab) => (
@@ -476,6 +561,8 @@ export function RncView({
                 className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   statusFilter === tab.id
                     ? 'bg-white text-slate-900 shadow-xs'
+                    : tab.id === 'Vencidas' && counts.vencidas > 0
+                    ? 'text-red-700 hover:text-red-800'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -510,10 +597,14 @@ export function RncView({
         </div>
       ) : (
         <div className="space-y-4">
-          {filteredRncs.map((rnc) => (
+          {filteredRncs.map((rnc) => {
+            const deadlineMeta = getRncDeadlineMeta(rnc, todayIso);
+            return (
             <article
               key={rnc.id}
-              className="bg-white border border-slate-200 rounded-lg p-5 lg:p-6"
+              className={`bg-white border rounded-lg p-5 lg:p-6 ${
+                deadlineMeta.isOverdue ? 'border-red-200' : 'border-slate-200'
+              }`}
             >
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 {/* Main Technical Content */}
@@ -592,11 +683,35 @@ export function RncView({
                         <span className="font-medium text-slate-800">{rnc.responsavelAcao}</span> ·{' '}
                         {rnc.equipeResponsavel}
                       </p>
-                      <p className="font-mono tabular-nums">
-                        Prazo de tratativa:{' '}
-                        <span className="text-slate-800 font-medium">{formatDateBR(rnc.prazo)}</span>
+                      <p className="font-mono tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>
+                          Prazo de tratativa:{' '}
+                          <span
+                            className={`font-medium ${
+                              deadlineMeta.isOverdue
+                                ? 'text-red-700 font-semibold'
+                                : deadlineMeta.isDueToday
+                                ? 'text-amber-700 font-semibold'
+                                : 'text-slate-800'
+                            }`}
+                          >
+                            {formatDateBR(rnc.prazo)}
+                          </span>
+                        </span>
+                        {deadlineMeta.isOverdue && (
+                          <span className="inline-flex items-center gap-1 font-sans font-semibold text-red-700">
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            Vencida há {deadlineMeta.daysOverdue}{' '}
+                            {deadlineMeta.daysOverdue === 1 ? 'dia' : 'dias'}
+                          </span>
+                        )}
+                        {deadlineMeta.isDueToday && (
+                          <span className="font-sans font-semibold text-amber-700">
+                            · Vence hoje
+                          </span>
+                        )}
                         {rnc.dataEncerramento && (
-                          <span className="text-emerald-700 ml-2">
+                          <span className="text-emerald-700">
                             · Encerrada em {formatDateBR(rnc.dataEncerramento)}
                           </span>
                         )}
@@ -675,27 +790,70 @@ export function RncView({
                   </div>
                 </div>
 
-                {/* Photographic Evidence Column */}
-                <div className="lg:col-span-4">
-                  <EvidenceImage
-                    src={rnc.fotoUrl}
-                    alt={`Evidência fotográfica ${rnc.codigo} — ${rnc.localExato}`}
-                    caption={rnc.fotoLegenda}
-                    onClick={
-                      rnc.fotoUrl
-                        ? () =>
+                {/* Photographic Evidence Column (Antes × Depois) */}
+                <div className="lg:col-span-4 space-y-3">
+                  {rnc.fotoCorrecaoUrl ? (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-semibold text-red-700">
+                          Antes (Ocorrência)
+                        </p>
+                        <EvidenceImage
+                          src={rnc.fotoUrl}
+                          alt={`Antes — ${rnc.codigo}`}
+                          caption={rnc.fotoLegenda}
+                          onClick={
+                            rnc.fotoUrl
+                              ? () =>
+                                  setLightboxPhoto({
+                                    url: rnc.fotoUrl!,
+                                    title: `${rnc.codigo} (Antes) — ${rnc.localExato}`,
+                                    caption: rnc.fotoLegenda,
+                                  })
+                              : undefined
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-semibold text-emerald-700">
+                          Depois (Correção)
+                        </p>
+                        <EvidenceImage
+                          src={rnc.fotoCorrecaoUrl}
+                          alt={`Depois — ${rnc.codigo}`}
+                          caption={rnc.fotoCorrecaoLegenda}
+                          onClick={() =>
                             setLightboxPhoto({
-                              url: rnc.fotoUrl!,
-                              title: `${rnc.codigo} — ${rnc.localExato}`,
-                              caption: rnc.fotoLegenda,
+                              url: rnc.fotoCorrecaoUrl!,
+                              title: `${rnc.codigo} (Depois — Correção) — ${rnc.localExato}`,
+                              caption: rnc.fotoCorrecaoLegenda,
                             })
-                        : undefined
-                    }
-                  />
+                          }
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <EvidenceImage
+                      src={rnc.fotoUrl}
+                      alt={`Evidência fotográfica ${rnc.codigo} — ${rnc.localExato}`}
+                      caption={rnc.fotoLegenda}
+                      onClick={
+                        rnc.fotoUrl
+                          ? () =>
+                              setLightboxPhoto({
+                                url: rnc.fotoUrl!,
+                                title: `${rnc.codigo} — ${rnc.localExato}`,
+                                caption: rnc.fotoLegenda,
+                              })
+                          : undefined
+                      }
+                    />
+                  )}
                 </div>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -1104,6 +1262,78 @@ export function RncView({
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F4C81]/20 focus:border-[#0F4C81]"
                   />
                 </div>
+              </div>
+
+              {/* After-Correction Photo (Depois) for Before × After Evidence */}
+              <div className="pt-3 border-t border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                    Foto da Correção — Depois (opcional, comparativo Antes × Depois)
+                  </label>
+                  {fotoCorrecaoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFotoCorrecaoUrl(undefined);
+                        setFotoCorrecaoLegenda('');
+                      }}
+                      className="text-xs font-medium text-red-700 hover:underline"
+                    >
+                      Remover foto da correção
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  ref={afterFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleAfterPhotoUpload}
+                  className="hidden"
+                />
+
+                {fotoCorrecaoUrl ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
+                    <div className="sm:col-span-5">
+                      <EvidenceImage src={fotoCorrecaoUrl} alt="Prévia da foto da correção" />
+                    </div>
+                    <div className="sm:col-span-7 space-y-2.5">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Legenda da Correção (Depois)
+                        </label>
+                        <input
+                          type="text"
+                          value={fotoCorrecaoLegenda}
+                          onChange={(e) => setFotoCorrecaoLegenda(e.target.value)}
+                          placeholder="Ex: Pranchamento instalado e sinalização restabelecida."
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F4C81]/20 focus:border-[#0F4C81]"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => afterFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0F4C81] hover:underline"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        Substituir foto da correção
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={afterPhotoLoading}
+                    onClick={() => afterFileInputRef.current?.click()}
+                    className="w-full flex items-center justify-center gap-2 py-3.5 px-4 border border-dashed border-emerald-300 rounded-md bg-emerald-50/40 hover:bg-emerald-50 text-xs font-medium text-emerald-900 transition-colors"
+                  >
+                    <Upload className="w-4 h-4 text-emerald-700" />
+                    {afterPhotoLoading
+                      ? 'Processando imagem...'
+                      : 'Anexar foto do serviço corrigido (Depois)'}
+                  </button>
+                )}
               </div>
 
               <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">

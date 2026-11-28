@@ -22,12 +22,21 @@ interface AssistantViewProps {
   isSignedIn: boolean;
 }
 
-const PROMPT_STARTERS = [
-  'Analise o avanço físico atual frente à Curva S e recomende ações para recuperar eventuais desvios.',
-  'Redija uma notificação técnica formal de fiscalização para a RNC-2026-001 citando a NR-18.',
-  'Monte um checklist técnico de campo para conferência de rede coletora PVC DN 150 (NBR 9649).',
-  'Resuma os pontos críticos do Boletim de Medição atual para apresentar na reunião com a coordenação.',
-];
+function buildDynamicPromptStarters(workspace: FieldWorkspaceState): string[] {
+  const openRnc = workspace.rncs.find((r) => r.status !== 'Encerrada') ?? workspace.rncs[0];
+  const primaryService = workspace.services[0];
+
+  return [
+    `Analise o avanço físico atual de "${workspace.config.nomeObra}" frente à Curva S e recomende ações para recuperar eventuais desvios.`,
+    openRnc
+      ? `Redija uma notificação técnica formal de fiscalização para a ${openRnc.codigo} (${openRnc.localExato}) citando ${openRnc.normaReferencia}.`
+      : `Monte um modelo de notificação técnica formal de não conformidade (RNC) pronto para uso em fiscalização de obra.`,
+    primaryService
+      ? `Monte um checklist técnico de campo para conferência do serviço "${primaryService.descricao}" (${primaryService.codigo}).`
+      : `Monte um checklist técnico de recebimento de serviços e conferência de diário de obra para iniciar esta fiscalização.`,
+    `Resuma os pontos críticos do ${workspace.config.boletimAtual} para apresentar na reunião com a coordenação.`,
+  ];
+}
 
 function buildLiveWorkspaceContext(workspace: FieldWorkspaceState): string {
   const metrics = computeGlobalMetrics(workspace);
@@ -82,6 +91,7 @@ export function AssistantView({
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const workspaceContext = useMemo(() => buildLiveWorkspaceContext(workspace), [workspace]);
+  const promptStarters = useMemo(() => buildDynamicPromptStarters(workspace), [workspace]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -90,6 +100,13 @@ export function AssistantView({
   const handleSend = async (textOverride?: string) => {
     const trimmed = (textOverride ?? input).trim();
     if (!trimmed || sending) return;
+
+    if (!isSignedIn || !authToken) {
+      setErrorText(
+        'Entre com sua conta Google no menu lateral para utilizar o Consultor Técnico de Obra.'
+      );
+      return;
+    }
 
     setSending(true);
     setErrorText(null);
@@ -238,18 +255,18 @@ export function AssistantView({
                 <span className="font-medium text-slate-800">{workspace.config.numeroContrato}</span>
                 {isSignedIn
                   ? ' e salva seu histórico na sua conta.'
-                  : '. Entre com sua conta Google no menu lateral para salvar seu histórico entre sessões.'}
+                  : '. Faça login com sua conta Google no menu lateral para habilitar o consultor técnico.'}
               </p>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {PROMPT_STARTERS.map((starter) => (
+              {promptStarters.map((starter) => (
                 <button
                   key={starter}
                   type="button"
-                  disabled={sending}
+                  disabled={sending || !isSignedIn}
                   onClick={() => handleSend(starter)}
-                  className="text-left p-4 text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-white hover:border-[#0F4C81] transition-colors leading-snug"
+                  className="text-left p-4 text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-white hover:border-[#0F4C81] disabled:opacity-60 disabled:cursor-not-allowed transition-colors leading-snug"
                 >
                   {starter}
                 </button>

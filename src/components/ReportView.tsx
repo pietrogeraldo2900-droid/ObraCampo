@@ -20,7 +20,11 @@ import {
   formatDateBR,
   formatNumberBR,
 } from '../utils/calculations';
-import { buildFilteredReportState, PdfReportOptions } from '../utils/pdfReport';
+import {
+  buildFilteredReportState,
+  computeReportMeasurementView,
+  PdfReportOptions,
+} from '../utils/pdfReport';
 import { EvidenceImage } from './EvidenceImage';
 
 interface ReportViewProps {
@@ -132,6 +136,10 @@ export function ReportView({
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const metrics = useMemo(() => computeGlobalMetrics(filteredState), [filteredState]);
+  const measurementView = useMemo(
+    () => computeReportMeasurementView(state, filteredState, reportOptions),
+    [state, filteredState, reportOptions]
+  );
   const serviceMap = useMemo(
     () => new Map(filteredState.services.map((s) => [s.id, s])),
     [filteredState.services]
@@ -719,19 +727,23 @@ export function ReportView({
           <div className="p-3.5">
             <span className="text-[11px] text-slate-500 block">Avanço Físico Global</span>
             <span className="text-lg font-bold font-mono tabular-nums text-slate-900">
-              {formatNumberBR(metrics.avancoFisicoGlobal, 1)}%
+              {formatNumberBR(measurementView.avancoFisicoGlobal, 1)}%
             </span>
           </div>
           <div className="p-3.5">
-            <span className="text-[11px] text-slate-500 block">Valor Medido Acumulado</span>
+            <span className="text-[11px] text-slate-500 block">
+              {measurementView.isFrozenSnapshot
+                ? 'Acumulado no Fechamento'
+                : 'Valor Medido Acumulado'}
+            </span>
             <span className="text-lg font-bold font-mono tabular-nums text-[#0F4C81]">
-              {formatCurrencyBRL(metrics.valorTotalMedido)}
+              {formatCurrencyBRL(measurementView.totalMedido)}
             </span>
           </div>
           <div className="p-3.5">
             <span className="text-[11px] text-slate-500 block">Valor Total do Contrato</span>
             <span className="text-lg font-bold font-mono tabular-nums text-slate-900">
-              {formatCurrencyBRL(metrics.valorTotalContrato)}
+              {formatCurrencyBRL(measurementView.totalContrato)}
             </span>
           </div>
           <div className="p-3.5">
@@ -746,7 +758,9 @@ export function ReportView({
         {includeMeasurement && (
           <section className="space-y-3">
             <h3 className="text-sm font-bold text-slate-900 border-b border-slate-200 pb-1.5">
-              1. Boletim de Medição Consolidado por Serviço
+              {measurementView.isFrozenSnapshot
+                ? '1. Boletim de Medição Consolidado (Memória Congelada do Fechamento)'
+                : '1. Boletim de Medição Consolidado por Serviço'}
             </h3>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -761,23 +775,27 @@ export function ReportView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {metrics.serviceSummaries.map((row) => (
-                    <tr key={row.service.id}>
+                  {measurementView.rows.map((row) => (
+                    <tr key={row.id}>
                       <td className="py-2 px-2 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                        {row.service.codigo}
+                        {row.codigo}
                       </td>
                       <td className="py-2 px-2">
-                        <span className="font-medium text-slate-900">{row.service.descricao}</span>
-                        <span className="text-slate-500 block">{row.service.nucleo}</span>
+                        <span className="font-medium text-slate-900">{row.descricao}</span>
+                        <span className="text-slate-500 block">{row.nucleo}</span>
                       </td>
                       <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                        {formatNumberBR(row.service.qtdContratada, 1)} {row.service.unidade}
+                        {formatNumberBR(row.qtdContratada, 1)} {row.unidade}
                       </td>
                       <td className="py-2 px-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
-                        {formatNumberBR(row.qtdAcumulada, 1)} {row.service.unidade}
+                        {formatNumberBR(row.qtdAcumulada, 1)} {row.unidade}
                       </td>
-                      <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                        {formatNumberBR(row.percentualAvanco, 1)}%
+                      <td
+                        className={`py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                          row.percentualReal > 100 ? 'font-semibold text-red-700' : ''
+                        }`}
+                      >
+                        {formatNumberBR(row.percentualReal, 1)}%
                       </td>
                       <td className="py-2 px-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
                         {formatCurrencyBRL(row.valorMedido)}
@@ -791,7 +809,7 @@ export function ReportView({
                       Total Medido Acumulado
                     </td>
                     <td className="py-2.5 px-2 text-right font-mono tabular-nums text-[#0F4C81]">
-                      {formatCurrencyBRL(metrics.valorTotalMedido)}
+                      {formatCurrencyBRL(measurementView.totalMedido)}
                     </td>
                   </tr>
                 </tfoot>
@@ -836,6 +854,25 @@ export function ReportView({
                               {srv?.codigo} — {srv?.descricao}
                             </div>
                             <div className="text-slate-600">{log.observacoes}</div>
+                            {(log.fotoUrl ||
+                              (typeof log.latitude === 'number' &&
+                                typeof log.longitude === 'number')) && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                                {log.fotoUrl && (
+                                  <img
+                                    src={log.fotoUrl}
+                                    alt={log.fotoLegenda || 'Foto do apontamento'}
+                                    className="w-10 h-10 rounded object-cover border border-slate-200"
+                                  />
+                                )}
+                                {typeof log.latitude === 'number' &&
+                                  typeof log.longitude === 'number' && (
+                                    <span className="font-mono">
+                                      GPS: {log.latitude.toFixed(4)}, {log.longitude.toFixed(4)}
+                                    </span>
+                                  )}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap align-top">
                             {formatNumberBR(log.quantidadeExecutada, 1)} {srv?.unidade}
@@ -887,11 +924,32 @@ export function ReportView({
                     </p>
                   </div>
                   <div className="sm:col-span-4">
-                    <EvidenceImage
-                      src={rnc.fotoUrl}
-                      alt={`Registro fotográfico ${rnc.codigo}`}
-                      caption={rnc.fotoLegenda}
-                    />
+                    {rnc.fotoCorrecaoUrl ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <p className="text-[10px] font-semibold text-red-700">Antes</p>
+                          <EvidenceImage
+                            src={rnc.fotoUrl}
+                            alt={`Antes ${rnc.codigo}`}
+                            caption={rnc.fotoLegenda}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-[10px] font-semibold text-emerald-700">Depois</p>
+                          <EvidenceImage
+                            src={rnc.fotoCorrecaoUrl}
+                            alt={`Depois ${rnc.codigo}`}
+                            caption={rnc.fotoCorrecaoLegenda}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <EvidenceImage
+                        src={rnc.fotoUrl}
+                        alt={`Registro fotográfico ${rnc.codigo}`}
+                        caption={rnc.fotoLegenda}
+                      />
+                    )}
                   </div>
                 </div>
               ))}
@@ -919,7 +977,9 @@ export function ReportView({
             <div className="pt-8 border-t border-slate-400">
               <p className="font-semibold text-slate-900">Preposto da Contratada</p>
               <p className="text-slate-500">Ciência de Medição e RNCs</p>
-              <p className="text-slate-400 font-mono mt-0.5">Data: ____/____/2026</p>
+              <p className="text-slate-400 font-mono mt-0.5">
+                Data: ____/____/{new Date().getFullYear()}
+              </p>
             </div>
           </section>
         )}

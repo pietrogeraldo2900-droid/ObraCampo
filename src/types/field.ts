@@ -81,6 +81,10 @@ export interface DailyLogEntry {
   statusConferencia: VerificationStatus;
   boletimFechadoId?: string;
   boletimFechadoCodigo?: string;
+  fotoUrl?: string;
+  fotoLegenda?: string;
+  latitude?: number;
+  longitude?: number;
 }
 
 export interface RncRecord {
@@ -101,6 +105,8 @@ export interface RncRecord {
   dataEncerramento?: string;
   fotoUrl?: string;
   fotoLegenda?: string;
+  fotoCorrecaoUrl?: string;
+  fotoCorrecaoLegenda?: string;
   latitude?: number;
   longitude?: number;
 }
@@ -119,6 +125,9 @@ export interface MeasurementBulletinItemSnapshot {
   codigo: string;
   descricao: string;
   unidade: string;
+  nucleo?: string;
+  qtdContratada?: number;
+  precoUnitario?: number;
   qtdAnterior: number;
   qtdPeriodo: number;
   qtdAcumulada: number;
@@ -165,6 +174,11 @@ export interface ProjectCatalogs {
   normas: string[];
   categorias: string[];
   unidades: string[];
+}
+
+export interface CatalogRenameBatch {
+  nucleo?: { from: string; to: string };
+  equipe?: { from: string; to: string };
 }
 
 export interface FieldWorkspaceState {

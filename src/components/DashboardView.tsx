@@ -15,8 +15,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Download, Plus, X } from 'lucide-react';
-import { AppSection, FieldWorkspaceState, RncSeverity, RncStatus } from '../types/field';
+import { ArrowRight, Download, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import {
+  AppSection,
+  FieldWorkspaceState,
+  PlannedCurvePoint,
+  RncSeverity,
+  RncStatus,
+} from '../types/field';
 import {
   computeDailyProductionLast30Days,
   computeGlobalMetrics,
@@ -25,11 +31,14 @@ import {
   formatCurrencyBRL,
   formatDateBR,
   formatNumberBR,
+  generatePlannedCurve,
 } from '../utils/calculations';
 
 interface DashboardViewProps {
   state: FieldWorkspaceState;
   onNavigate: (section: AppSection) => void;
+  onInspectRncs: (filter: { status?: RncStatus | 'Vencidas'; severity?: RncSeverity }) => void;
+  onUpdatePlannedCurve: (curve: PlannedCurvePoint[]) => void;
   onOpenNewLog: () => void;
   onOpenNewRnc: () => void;
 }
@@ -66,6 +75,8 @@ const RNC_SEVERITY_META: Array<{ key: RncSeverity; label: string; color: string 
 export function DashboardView({
   state,
   onNavigate,
+  onInspectRncs,
+  onUpdatePlannedCurve,
   onOpenNewLog,
   onOpenNewRnc,
 }: DashboardViewProps) {
@@ -75,8 +86,51 @@ export function DashboardView({
   const [hoveredStatusKey, setHoveredStatusKey] = useState<string | null>(null);
   const [hoveredSeverityKey, setHoveredSeverityKey] = useState<string | null>(null);
 
+  // Curva S editor modal
+  const [curveModalOpen, setCurveModalOpen] = useState(false);
+  const [curveDraft, setCurveDraft] = useState<PlannedCurvePoint[]>([]);
+  const [curveError, setCurveError] = useState('');
+
   const metrics = computeGlobalMetrics(state);
   const serviceMap = new Map(state.services.map((s) => [s.id, s]));
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const overdueRncsCount = useMemo(
+    () =>
+      state.rncs.filter((r) => r.status !== 'Encerrada' && Boolean(r.prazo) && r.prazo < todayIso)
+        .length,
+    [state.rncs, todayIso]
+  );
+
+  const openCurveModal = () => {
+    const base =
+      state.plannedCurve.length > 0
+        ? state.plannedCurve.map((p) => ({ ...p }))
+        : generatePlannedCurve(state.config.dataInicio, state.config.dataPrevistaFim);
+    setCurveDraft(base);
+    setCurveError('');
+    setCurveModalOpen(true);
+  };
+
+  const handleSaveCurve = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = curveDraft
+      .map((p) => ({
+        semana: p.semana.trim(),
+        dataLimite: p.dataLimite.trim(),
+        previstoPct: Math.max(0, Math.min(100, Number(p.previstoPct))),
+      }))
+      .filter((p) => p.semana && p.dataLimite && Number.isFinite(p.previstoPct));
+
+    if (cleaned.length < 2) {
+      setCurveError('Informe pelo menos 2 marcos cronológicos para montar a Curva S.');
+      return;
+    }
+
+    const sorted = [...cleaned].sort((a, b) => a.dataLimite.localeCompare(b.dataLimite));
+    onUpdatePlannedCurve(sorted);
+    setCurveModalOpen(false);
+  };
 
   const daily30d = useMemo(
     () => computeDailyProductionLast30Days(state.logs, state.services, dailyNucleoFilter),
@@ -244,15 +298,28 @@ export function DashboardView({
               abertas ou em tratativa
             </span>
           </div>
-          <p
-            className={`text-xs font-medium ${
-              metrics.rncsCriticasAbertas > 0 ? 'text-red-700' : 'text-emerald-700'
-            }`}
-          >
-            {metrics.rncsCriticasAbertas > 0
-              ? `${metrics.rncsCriticasAbertas} de severidade alta ou crítica`
-              : 'Sem pendências críticas ativas'}
-          </p>
+          {overdueRncsCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => onInspectRncs({ status: 'Vencidas' })}
+              className="text-xs font-semibold text-red-700 hover:underline text-left"
+            >
+              {overdueRncsCount} com prazo vencido
+              {metrics.rncsCriticasAbertas > 0
+                ? ` · ${metrics.rncsCriticasAbertas} alta/crítica`
+                : ''}
+            </button>
+          ) : (
+            <p
+              className={`text-xs font-medium ${
+                metrics.rncsCriticasAbertas > 0 ? 'text-red-700' : 'text-emerald-700'
+              }`}
+            >
+              {metrics.rncsCriticasAbertas > 0
+                ? `${metrics.rncsCriticasAbertas} de severidade alta ou crítica`
+                : 'Sem pendências críticas ativas'}
+            </p>
+          )}
         </div>
       </section>
 
@@ -269,7 +336,7 @@ export function DashboardView({
                 Percentual acumulado ponderado pelo valor contratual dos serviços executados
               </p>
             </div>
-            <div className="flex items-center gap-4 text-xs text-slate-600 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 shrink-0">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-4 h-0.5 bg-[#0F4C81] inline-block" />
                 Realizado (%)
@@ -278,6 +345,14 @@ export function DashboardView({
                 <span className="w-4 border-t-2 border-dashed border-slate-400 inline-block" />
                 Previsto (%)
               </span>
+              <button
+                type="button"
+                onClick={openCurveModal}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0F4C81] bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 transition-colors whitespace-nowrap"
+              >
+                <Pencil className="w-3 h-3" />
+                Editar Curva S
+              </button>
             </div>
           </div>
 
@@ -849,11 +924,19 @@ export function DashboardView({
                         setHoveredStatusKey(slice ? slice.key : null);
                       }}
                       onMouseLeave={() => setHoveredStatusKey(null)}
+                      onClick={(_, index) => {
+                        const slice = rncStatusDistribution.active[index];
+                        if (slice) {
+                          onInspectRncs({ status: slice.key as RncStatus });
+                        }
+                      }}
+                      cursor="pointer"
                     >
                       {rncStatusDistribution.active.map((slice) => (
                         <Cell
                           key={slice.key}
                           fill={slice.color}
+                          cursor="pointer"
                           fillOpacity={
                             hoveredStatusKey && hoveredStatusKey !== slice.key ? 0.35 : 1
                           }
@@ -879,6 +962,7 @@ export function DashboardView({
                               {slice.count === 1 ? 'ocorrência' : 'ocorrências'} (
                               {formatNumberBR(slice.pct, 1)}%)
                             </p>
+                            <p className="text-[11px] text-[#0F4C81]">Clique para filtrar RNCs</p>
                           </div>
                         );
                       }}
@@ -891,13 +975,15 @@ export function DashboardView({
                 {rncStatusDistribution.all.map((item) => {
                   const isDimmed = hoveredStatusKey !== null && hoveredStatusKey !== item.key;
                   return (
-                    <div
+                    <button
                       key={item.key}
+                      type="button"
+                      onClick={() => onInspectRncs({ status: item.key as RncStatus })}
                       onMouseEnter={() => {
                         if (item.count > 0) setHoveredStatusKey(item.key);
                       }}
                       onMouseLeave={() => setHoveredStatusKey(null)}
-                      className={`py-2.5 flex items-center justify-between gap-3 transition-opacity ${
+                      className={`w-full text-left py-2.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 flex items-center justify-between gap-3 transition-all ${
                         isDimmed ? 'opacity-45' : 'opacity-100'
                       }`}
                     >
@@ -926,7 +1012,7 @@ export function DashboardView({
                           {formatNumberBR(item.pct, 1)}%
                         </span>
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -997,11 +1083,19 @@ export function DashboardView({
                         setHoveredSeverityKey(slice ? slice.key : null);
                       }}
                       onMouseLeave={() => setHoveredSeverityKey(null)}
+                      onClick={(_, index) => {
+                        const slice = rncSeverityDistribution.active[index];
+                        if (slice) {
+                          onInspectRncs({ severity: slice.key as RncSeverity });
+                        }
+                      }}
+                      cursor="pointer"
                     >
                       {rncSeverityDistribution.active.map((slice) => (
                         <Cell
                           key={slice.key}
                           fill={slice.color}
+                          cursor="pointer"
                           fillOpacity={
                             hoveredSeverityKey && hoveredSeverityKey !== slice.key ? 0.35 : 1
                           }
@@ -1027,6 +1121,7 @@ export function DashboardView({
                               {slice.count === 1 ? 'ocorrência' : 'ocorrências'} (
                               {formatNumberBR(slice.pct, 1)}%)
                             </p>
+                            <p className="text-[11px] text-[#0F4C81]">Clique para filtrar RNCs</p>
                           </div>
                         );
                       }}
@@ -1039,13 +1134,15 @@ export function DashboardView({
                 {rncSeverityDistribution.all.map((item) => {
                   const isDimmed = hoveredSeverityKey !== null && hoveredSeverityKey !== item.key;
                   return (
-                    <div
+                    <button
                       key={item.key}
+                      type="button"
+                      onClick={() => onInspectRncs({ severity: item.key as RncSeverity })}
                       onMouseEnter={() => {
                         if (item.count > 0) setHoveredSeverityKey(item.key);
                       }}
                       onMouseLeave={() => setHoveredSeverityKey(null)}
-                      className={`py-2.5 flex items-center justify-between gap-3 transition-opacity ${
+                      className={`w-full text-left py-2.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 flex items-center justify-between gap-3 transition-all ${
                         isDimmed ? 'opacity-45' : 'opacity-100'
                       }`}
                     >
@@ -1074,7 +1171,7 @@ export function DashboardView({
                           {formatNumberBR(item.pct, 1)}%
                         </span>
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -1231,7 +1328,14 @@ export function DashboardView({
                   </p>
                   <p className="text-xs text-slate-500">
                     {rnc.nucleo} · {rnc.normaReferencia.split(' — ')[0]} · Prazo{' '}
-                    <span className="font-mono tabular-nums">{formatDateBR(rnc.prazo)}</span>
+                    <span
+                      className={`font-mono tabular-nums ${
+                        rnc.prazo && rnc.prazo < todayIso ? 'text-red-700 font-semibold' : ''
+                      }`}
+                    >
+                      {formatDateBR(rnc.prazo)}
+                      {rnc.prazo && rnc.prazo < todayIso ? ' (Vencida)' : ''}
+                    </span>
                   </p>
                 </button>
               ))}
@@ -1239,6 +1343,182 @@ export function DashboardView({
           )}
         </div>
       </section>
+
+      {/* Editable Curva S Modal */}
+      {curveModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="curve-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg w-full max-w-2xl shadow-lg overflow-hidden my-auto">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <h2 id="curve-modal-title" className="text-lg font-semibold text-slate-900">
+                  Editar Linha de Base — Curva S Prevista
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Ajuste os marcos cronológicos e o percentual acumulado previsto de cada etapa do contrato.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCurveModalOpen(false)}
+                aria-label="Fechar"
+                className="p-2 text-slate-400 hover:text-slate-700 rounded-md hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCurve} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
+              {curveError && (
+                <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
+                  {curveError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurveDraft(
+                      generatePlannedCurve(state.config.dataInicio, state.config.dataPrevistaFim)
+                    );
+                    setCurveError('');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                  Gerar automaticamente pelo prazo do contrato
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const last = curveDraft[curveDraft.length - 1];
+                    const nextDate = last?.dataLimite
+                      ? new Date(new Date(`${last.dataLimite}T12:00:00`).getTime() + 14 * 86400000)
+                          .toISOString()
+                          .slice(0, 10)
+                      : todayIso;
+                    setCurveDraft((prev) => [
+                      ...prev,
+                      {
+                        semana: `M${String(prev.length + 1).padStart(2, '0')}`,
+                        dataLimite: nextDate,
+                        previstoPct: Math.min(100, (last?.previstoPct ?? 0) + 10),
+                      },
+                    ]);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 font-medium text-[#0F4C81] bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Adicionar marco
+                </button>
+              </div>
+
+              <div className="border border-slate-200 rounded-md overflow-hidden">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                      <th className="py-2 px-3">Marco / Semana</th>
+                      <th className="py-2 px-3">Data Limite</th>
+                      <th className="py-2 px-3 text-right">Previsto Acum. (%)</th>
+                      <th className="py-2 px-3 text-right w-12">Remover</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {curveDraft.map((point, idx) => (
+                      <tr key={idx}>
+                        <td className="py-2 px-3">
+                          <input
+                            type="text"
+                            required
+                            value={point.semana}
+                            onChange={(e) =>
+                              setCurveDraft((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, semana: e.target.value } : item
+                                )
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0F4C81]"
+                          />
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="date"
+                            required
+                            value={point.dataLimite}
+                            onChange={(e) =>
+                              setCurveDraft((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, dataLimite: e.target.value } : item
+                                )
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0F4C81]"
+                          />
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step="0.5"
+                            required
+                            value={point.previstoPct}
+                            onChange={(e) =>
+                              setCurveDraft((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? { ...item, previstoPct: Number(e.target.value) }
+                                    : item
+                                )
+                              )
+                            }
+                            className="w-24 ml-auto block px-2.5 py-1.5 text-xs font-mono text-right border border-slate-300 rounded focus:outline-none focus:border-[#0F4C81]"
+                          />
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          <button
+                            type="button"
+                            disabled={curveDraft.length <= 2}
+                            onClick={() =>
+                              setCurveDraft((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            aria-label="Remover marco"
+                            className="p-1.5 text-slate-400 hover:text-red-700 disabled:opacity-30 rounded"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setCurveModalOpen(false)}
+                  className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-sm font-medium text-white bg-[#0F4C81] rounded-md hover:bg-[#0B3B65]"
+                >
+                  Salvar Curva S
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import {
   DailyLogEntry,
   FieldWorkspaceState,
+  PlannedCurvePoint,
   RncRecord,
   ServiceItem,
 } from '../types/field';
@@ -117,6 +118,81 @@ export function extractBulletinCode(label: string, fallbackIndex: number): strin
   const match = /(BM-\d+)/i.exec(label);
   if (match) return match[1].toUpperCase();
   return `BM-${String(fallbackIndex).padStart(2, '0')}`;
+}
+
+export function generatePlannedCurve(
+  dataInicio?: string,
+  dataPrevistaFim?: string
+): PlannedCurvePoint[] {
+  const parseIso = (iso?: string): Date | null => {
+    if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+    const d = new Date(`${iso}T12:00:00Z`);
+    return Number.isNaN(d.getTime()) ? null : d;
+  };
+
+  const startDate = parseIso(dataInicio) ?? new Date();
+  let endDate = parseIso(dataPrevistaFim);
+  const minSpanMs = 30 * 86400000;
+
+  if (!endDate || endDate.getTime() <= startDate.getTime() + 6 * 86400000) {
+    endDate = new Date(startDate.getTime() + Math.max(minSpanMs, 180 * 86400000));
+  }
+
+  const totalSpanMs = endDate.getTime() - startDate.getTime();
+  const milestones: Array<{ label: string; fraction: number; previstoPct: number }> = [
+    { label: 'Marco 1', fraction: 1 / 6, previstoPct: 10 },
+    { label: 'Marco 2', fraction: 2 / 6, previstoPct: 26 },
+    { label: 'Marco 3', fraction: 3 / 6, previstoPct: 48 },
+    { label: 'Marco 4', fraction: 4 / 6, previstoPct: 72 },
+    { label: 'Marco 5', fraction: 5 / 6, previstoPct: 90 },
+    { label: 'Conclusão', fraction: 1, previstoPct: 100 },
+  ];
+
+  const monthsShort = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+
+  return milestones.map((m, idx) => {
+    const dt = new Date(startDate.getTime() + Math.round(totalSpanMs * m.fraction));
+    const iso = dt.toISOString().slice(0, 10);
+    const label =
+      idx === milestones.length - 1
+        ? `Conclusão (${monthsShort[dt.getUTCMonth()]}/${String(dt.getUTCFullYear()).slice(-2)})`
+        : `${monthsShort[dt.getUTCMonth()]}/${String(dt.getUTCFullYear()).slice(-2)}`;
+    return {
+      semana: label,
+      dataLimite: iso,
+      previstoPct: m.previstoPct,
+    };
+  });
+}
+
+export function generateNextServiceCode(services: ServiceItem[]): string {
+  let maxNum = 0;
+  for (const srv of services) {
+    const match = /^SRV-(\d+)$/i.exec(srv.codigo.trim());
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  const next = Math.max(maxNum + 1, services.length + 1);
+  return `SRV-${String(next).padStart(2, '0')}`;
+}
+
+export function generateNextRncCode(rncs: RncRecord[], year = new Date().getFullYear()): string {
+  let maxNum = 0;
+  const regex = new RegExp(`^RNC-${year}-(\\d+)$`, 'i');
+  for (const rnc of rncs) {
+    const match = regex.exec(rnc.codigo.trim());
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  return `RNC-${year}-${String(maxNum + 1).padStart(3, '0')}`;
 }
 
 export function computeServiceMeasurements(

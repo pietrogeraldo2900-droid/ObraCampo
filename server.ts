@@ -4,12 +4,15 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { GenerateContentResponse } from '@google/genai';
-import { optionalAuth, requireAuth } from './src/middleware/auth.ts';
+import { requireAuth } from './src/middleware/auth.ts';
 import type { AuthRequest } from './src/middleware/auth.ts';
 import { NORMAS_CATALOGO } from './src/data/initialData.ts';
+import type { CatalogRenameBatch } from './src/types/field.ts';
 import {
   DEFAULT_PROJECT_ID,
+  DomainError,
   appendChatMessagesForUser,
+  batchUpsertServicesForUser,
   clearChatHistoryForUser,
   closeMeasurementBulletinForUser,
   createProjectForUser,
@@ -24,6 +27,7 @@ import {
   replaceFullWorkspaceForUser,
   updateProjectCatalogsForUser,
   updateProjectConfigForUser,
+  updateProjectPlannedCurveForUser,
   upsertDailyLogForUser,
   upsertRncForUser,
   upsertServiceForUser,
@@ -34,6 +38,9 @@ const __dirname = path.dirname(__filename);
 
 const ALLOWED_CHAT_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const VALID_WEATHER = new Set(['Ensolarado', 'Nublado', 'Chuva Leve', 'Chuva Forte']);
+const VALID_VERIFICATION = new Set(['Conferido', 'Pendente']);
+const VALID_RNC_STATUS = new Set(['Aberta', 'Em Tratativa', 'Encerrada']);
 const VALID_RNC_CATEGORIES = new Set([
   'Execução de Obra',
   'Materiais e Especificação',
@@ -42,6 +49,44 @@ const VALID_RNC_CATEGORIES = new Set([
   'Meio Ambiente e Sinalização',
 ]);
 const VALID_RNC_SEVERITIES = new Set(['Baixa', 'Média', 'Alta', 'Crítica']);
+
+function createRateLimiter(options: { windowMs: number; maxRequests: number; message: string }) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const key = req.user?.uid || req.ip || 'anonymous';
+    const current = buckets.get(key);
+    if (!current || current.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      if (buckets.size > 1000) {
+        for (const [k, v] of buckets.entries()) {
+          if (v.resetAt <= now) buckets.delete(k);
+        }
+      }
+      return next();
+    }
+    if (current.count >= options.maxRequests) {
+      const retrySec = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({ error: options.message });
+    }
+    current.count += 1;
+    return next();
+  };
+}
+
+function clampString(val: unknown, maxLen: number, fallback = ''): string {
+  if (typeof val !== 'string') return fallback;
+  return val.trim().slice(0, maxLen);
+}
+
+function handleRouteError(res: express.Response, error: unknown, fallbackMessage: string) {
+  if (error instanceof DomainError) {
+    return res.status(error.statusCode).json({ error: error.message });
+  }
+  console.error(fallbackMessage, error);
+  return res.status(500).json({ error: fallbackMessage });
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -195,8 +240,7 @@ async function startServer() {
       await deleteProjectForUser(req.user!.uid, targetProjectId);
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao excluir obra.';
-      res.status(400).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao excluir obra.');
     }
   });
 
@@ -228,11 +272,23 @@ async function startServer() {
       if (!isValidOptionalCoord(body.latitude, body.longitude)) {
         return res.status(400).json({ error: 'Coordenadas geográficas inválidas.' });
       }
-      await updateProjectConfigForUser(req.user!.uid, projectId, body);
+      await updateProjectConfigForUser(req.user!.uid, projectId, {
+        nomeObra: clampString(body.nomeObra, 200),
+        numeroContrato: clampString(body.numeroContrato, 120),
+        contratante: clampString(body.contratante, 160),
+        localizacao: clampString(body.localizacao, 200),
+        responsavelTecnico: clampString(body.responsavelTecnico, 140),
+        cargoResponsavel: clampString(body.cargoResponsavel, 140),
+        registroConselho: clampString(body.registroConselho, 80),
+        boletimAtual: clampString(body.boletimAtual, 80, 'BM-01'),
+        dataInicio: clampString(body.dataInicio, 20),
+        dataPrevistaFim: clampString(body.dataPrevistaFim, 20),
+        latitude: typeof body.latitude === 'number' ? body.latitude : undefined,
+        longitude: typeof body.longitude === 'number' ? body.longitude : undefined,
+      });
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao atualizar contrato.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao atualizar contrato.');
     }
   });
 
@@ -316,11 +372,128 @@ async function startServer() {
         unidades: cleanStringList(body.unidades, 24, 40),
       };
 
-      await updateProjectCatalogsForUser(req.user!.uid, projectId, sanitizedCatalogs);
+      let renames: CatalogRenameBatch | undefined;
+      if (body.renames && typeof body.renames === 'object') {
+        const rawRenames = body.renames as Record<string, unknown>;
+        const parsedRenames: CatalogRenameBatch = {};
+        if (
+          rawRenames.nucleo &&
+          typeof rawRenames.nucleo === 'object' &&
+          typeof (rawRenames.nucleo as { from?: unknown }).from === 'string' &&
+          typeof (rawRenames.nucleo as { to?: unknown }).to === 'string'
+        ) {
+          const from = clampString((rawRenames.nucleo as { from: string }).from, 120);
+          const to = clampString((rawRenames.nucleo as { to: string }).to, 120);
+          if (from && to && from !== to) parsedRenames.nucleo = { from, to };
+        }
+        if (
+          rawRenames.equipe &&
+          typeof rawRenames.equipe === 'object' &&
+          typeof (rawRenames.equipe as { from?: unknown }).from === 'string' &&
+          typeof (rawRenames.equipe as { to?: unknown }).to === 'string'
+        ) {
+          const from = clampString((rawRenames.equipe as { from: string }).from, 120);
+          const to = clampString((rawRenames.equipe as { to: string }).to, 120);
+          if (from && to && from !== to) parsedRenames.equipe = { from, to };
+        }
+        if (parsedRenames.nucleo || parsedRenames.equipe) {
+          renames = parsedRenames;
+        }
+      }
+
+      await updateProjectCatalogsForUser(req.user!.uid, projectId, sanitizedCatalogs, renames);
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao salvar cadastros da obra.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao salvar cadastros da obra.');
+    }
+  });
+
+  app.put('/api/workspace/curve', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const projectId = resolveProjectId(req);
+      const rawCurve = req.body?.plannedCurve;
+      if (!Array.isArray(rawCurve) || rawCurve.length < 2 || rawCurve.length > 36) {
+        return res.status(400).json({
+          error: 'Informe entre 2 e 36 marcos válidos para a Curva S prevista.',
+        });
+      }
+      const sanitizedCurve = rawCurve
+        .filter(
+          (pt: unknown): pt is { semana: string; dataLimite: string; previstoPct: number } =>
+            Boolean(pt) &&
+            typeof pt === 'object' &&
+            typeof (pt as { semana?: unknown }).semana === 'string' &&
+            typeof (pt as { dataLimite?: unknown }).dataLimite === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test((pt as { dataLimite: string }).dataLimite.trim()) &&
+            typeof (pt as { previstoPct?: unknown }).previstoPct === 'number' &&
+            Number.isFinite((pt as { previstoPct: number }).previstoPct)
+        )
+        .map((pt) => ({
+          semana: clampString(pt.semana, 40, 'Marco'),
+          dataLimite: pt.dataLimite.trim(),
+          previstoPct: Math.max(0, Math.min(100, Number(pt.previstoPct.toFixed(1)))),
+        }))
+        .sort((a, b) => a.dataLimite.localeCompare(b.dataLimite));
+
+      if (sanitizedCurve.length < 2) {
+        return res.status(400).json({ error: 'Dados dos marcos da Curva S inválidos.' });
+      }
+
+      await updateProjectPlannedCurveForUser(req.user!.uid, projectId, sanitizedCurve);
+      res.json({ ok: true });
+    } catch (error) {
+      handleRouteError(res, error, 'Erro ao salvar Curva S.');
+    }
+  });
+
+  app.post('/api/workspace/services/batch', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const projectId = resolveProjectId(req);
+      const rawItems = req.body?.items;
+      if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > 300) {
+        return res
+          .status(400)
+          .json({ error: 'Envie entre 1 e 300 itens válidos para importação em lote.' });
+      }
+
+      const sanitizedItems = rawItems
+        .filter(
+          (item: unknown): item is Record<string, unknown> =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as { codigo?: unknown }).codigo === 'string' &&
+            (item as { codigo: string }).codigo.trim().length > 0 &&
+            typeof (item as { descricao?: unknown }).descricao === 'string' &&
+            (item as { descricao: string }).descricao.trim().length > 0 &&
+            typeof (item as { qtdContratada?: unknown }).qtdContratada === 'number' &&
+            Number.isFinite((item as { qtdContratada: number }).qtdContratada) &&
+            (item as { qtdContratada: number }).qtdContratada > 0 &&
+            typeof (item as { precoUnitario?: unknown }).precoUnitario === 'number' &&
+            Number.isFinite((item as { precoUnitario: number }).precoUnitario) &&
+            (item as { precoUnitario: number }).precoUnitario > 0
+        )
+        .map((item, idx) => ({
+          id:
+            typeof item.id === 'string' && item.id.trim()
+              ? clampString(item.id, 80)
+              : `srv-imp-${Date.now()}-${idx}`,
+          codigo: clampString(item.codigo, 40).toUpperCase(),
+          nucleo: clampString(item.nucleo, 120, 'Frente Principal'),
+          descricao: clampString(item.descricao, 300),
+          unidade: clampString(item.unidade, 24, 'un'),
+          qtdContratada: Number(item.qtdContratada),
+          precoUnitario: Number(item.precoUnitario),
+          categoria: clampString(item.categoria, 80, 'Civil'),
+        }));
+
+      if (sanitizedItems.length === 0) {
+        return res.status(400).json({ error: 'Nenhum item válido encontrado na planilha.' });
+      }
+
+      const count = await batchUpsertServicesForUser(req.user!.uid, projectId, sanitizedItems);
+      res.status(201).json({ ok: true, count });
+    } catch (error) {
+      handleRouteError(res, error, 'Erro ao importar itens da planilha.');
     }
   });
 
@@ -331,21 +504,33 @@ async function startServer() {
       if (
         !item ||
         typeof item.codigo !== 'string' ||
+        !item.codigo.trim() ||
         typeof item.descricao !== 'string' ||
+        !item.descricao.trim() ||
         typeof item.qtdContratada !== 'number' ||
         !Number.isFinite(item.qtdContratada) ||
-        item.qtdContratada < 0 ||
+        item.qtdContratada <= 0 ||
         typeof item.precoUnitario !== 'number' ||
         !Number.isFinite(item.precoUnitario) ||
-        item.precoUnitario < 0
+        item.precoUnitario <= 0
       ) {
-        return res.status(400).json({ error: 'Dados do item de serviço inválidos.' });
+        return res.status(400).json({
+          error: 'Dados do item de serviço inválidos. Quantidade e preço unitário devem ser maiores que zero.',
+        });
       }
-      await upsertServiceForUser(req.user!.uid, projectId, { ...item, id: req.params.id });
+      await upsertServiceForUser(req.user!.uid, projectId, {
+        id: clampString(req.params.id, 80),
+        codigo: clampString(item.codigo, 40).toUpperCase(),
+        nucleo: clampString(item.nucleo, 120, 'Frente Principal'),
+        descricao: clampString(item.descricao, 300),
+        unidade: clampString(item.unidade, 24, 'un'),
+        qtdContratada: item.qtdContratada,
+        precoUnitario: item.precoUnitario,
+        categoria: clampString(item.categoria, 80, 'Civil'),
+      });
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao salvar serviço.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao salvar serviço.');
     }
   });
 
@@ -355,8 +540,7 @@ async function startServer() {
       await deleteServiceForUser(req.user!.uid, projectId, req.params.id);
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao excluir serviço.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao excluir serviço.');
     }
   });
 
@@ -367,18 +551,53 @@ async function startServer() {
       if (
         !entry ||
         typeof entry.data !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(entry.data.trim()) ||
         typeof entry.servicoId !== 'string' ||
+        !entry.servicoId.trim() ||
         typeof entry.quantidadeExecutada !== 'number' ||
         !Number.isFinite(entry.quantidadeExecutada) ||
-        entry.quantidadeExecutada < 0
+        entry.quantidadeExecutada <= 0 ||
+        !isSafeImageUrl(entry.fotoUrl) ||
+        !isValidOptionalCoord(entry.latitude, entry.longitude)
       ) {
         return res.status(400).json({ error: 'Dados do apontamento inválidos.' });
       }
-      await upsertDailyLogForUser(req.user!.uid, projectId, { ...entry, id: req.params.id });
+      const clima =
+        typeof entry.clima === 'string' && VALID_WEATHER.has(entry.clima)
+          ? entry.clima
+          : 'Ensolarado';
+      const statusConferencia =
+        typeof entry.statusConferencia === 'string' &&
+        VALID_VERIFICATION.has(entry.statusConferencia)
+          ? entry.statusConferencia
+          : 'Pendente';
+      const efetivo =
+        typeof entry.efetivo === 'number' && Number.isFinite(entry.efetivo)
+          ? Math.max(1, Math.min(2000, Math.round(entry.efetivo)))
+          : 1;
+
+      await upsertDailyLogForUser(req.user!.uid, projectId, {
+        id: clampString(req.params.id, 80),
+        data: entry.data.trim(),
+        nucleo: clampString(entry.nucleo, 120, 'Frente Principal'),
+        equipe: clampString(entry.equipe, 120, 'Equipe de Campo'),
+        servicoId: clampString(entry.servicoId, 80),
+        quantidadeExecutada: entry.quantidadeExecutada,
+        efetivo,
+        clima,
+        observacoes: clampString(entry.observacoes, 2000),
+        statusConferencia,
+        fotoUrl: typeof entry.fotoUrl === 'string' && entry.fotoUrl ? entry.fotoUrl : undefined,
+        fotoLegenda:
+          typeof entry.fotoLegenda === 'string' && entry.fotoLegenda.trim()
+            ? clampString(entry.fotoLegenda, 300)
+            : undefined,
+        latitude: typeof entry.latitude === 'number' ? entry.latitude : undefined,
+        longitude: typeof entry.longitude === 'number' ? entry.longitude : undefined,
+      });
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao salvar apontamento.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao salvar apontamento.');
     }
   });
 
@@ -388,8 +607,7 @@ async function startServer() {
       await deleteDailyLogForUser(req.user!.uid, projectId, req.params.id);
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao excluir apontamento.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao excluir apontamento.');
     }
   });
 
@@ -400,18 +618,68 @@ async function startServer() {
       if (
         !record ||
         typeof record.codigo !== 'string' ||
+        !record.codigo.trim() ||
         typeof record.localExato !== 'string' ||
+        !record.localExato.trim() ||
         typeof record.descricao !== 'string' ||
+        !record.descricao.trim() ||
         !isSafeImageUrl(record.fotoUrl) ||
+        !isSafeImageUrl(record.fotoCorrecaoUrl) ||
         !isValidOptionalCoord(record.latitude, record.longitude)
       ) {
         return res.status(400).json({ error: 'Dados da RNC inválidos.' });
       }
-      await upsertRncForUser(req.user!.uid, projectId, { ...record, id: req.params.id });
+      const categoria =
+        typeof record.categoria === 'string' && VALID_RNC_CATEGORIES.has(record.categoria)
+          ? record.categoria
+          : 'Execução de Obra';
+      const severidade =
+        typeof record.severidade === 'string' && VALID_RNC_SEVERITIES.has(record.severidade)
+          ? record.severidade
+          : 'Alta';
+      const status =
+        typeof record.status === 'string' && VALID_RNC_STATUS.has(record.status)
+          ? record.status
+          : 'Aberta';
+
+      await upsertRncForUser(req.user!.uid, projectId, {
+        id: clampString(req.params.id, 80),
+        codigo: clampString(record.codigo, 40),
+        dataRegistro: clampString(record.dataRegistro, 20, new Date().toISOString().slice(0, 10)),
+        nucleo: clampString(record.nucleo, 120, 'Frente Principal'),
+        localExato: clampString(record.localExato, 240),
+        equipeResponsavel: clampString(record.equipeResponsavel, 120),
+        categoria,
+        normaReferencia: clampString(record.normaReferencia, 200),
+        severidade,
+        status,
+        descricao: clampString(record.descricao, 2500),
+        acaoCorretiva: clampString(record.acaoCorretiva, 2500),
+        responsavelAcao: clampString(record.responsavelAcao, 140),
+        prazo: clampString(record.prazo, 20),
+        dataEncerramento:
+          typeof record.dataEncerramento === 'string' && record.dataEncerramento.trim()
+            ? clampString(record.dataEncerramento, 20)
+            : undefined,
+        fotoUrl: typeof record.fotoUrl === 'string' && record.fotoUrl ? record.fotoUrl : undefined,
+        fotoLegenda:
+          typeof record.fotoLegenda === 'string' && record.fotoLegenda.trim()
+            ? clampString(record.fotoLegenda, 300)
+            : undefined,
+        fotoCorrecaoUrl:
+          typeof record.fotoCorrecaoUrl === 'string' && record.fotoCorrecaoUrl
+            ? record.fotoCorrecaoUrl
+            : undefined,
+        fotoCorrecaoLegenda:
+          typeof record.fotoCorrecaoLegenda === 'string' && record.fotoCorrecaoLegenda.trim()
+            ? clampString(record.fotoCorrecaoLegenda, 300)
+            : undefined,
+        latitude: typeof record.latitude === 'number' ? record.latitude : undefined,
+        longitude: typeof record.longitude === 'number' ? record.longitude : undefined,
+      });
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao salvar RNC.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao salvar RNC.');
     }
   });
 
@@ -421,8 +689,7 @@ async function startServer() {
       await deleteRncForUser(req.user!.uid, projectId, req.params.id);
       res.json({ ok: true });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao excluir RNC.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao excluir RNC.');
     }
   });
 
@@ -433,42 +700,32 @@ async function startServer() {
       if (
         !bulletin ||
         typeof bulletin.id !== 'string' ||
+        !bulletin.id.trim() ||
         typeof bulletin.codigo !== 'string' ||
+        !bulletin.codigo.trim() ||
         typeof bulletin.dataFechamento !== 'string' ||
-        typeof bulletin.valorAnterior !== 'number' ||
-        !Number.isFinite(bulletin.valorAnterior) ||
-        typeof bulletin.valorPeriodo !== 'number' ||
-        !Number.isFinite(bulletin.valorPeriodo) ||
-        typeof bulletin.valorAcumulado !== 'number' ||
-        !Number.isFinite(bulletin.valorAcumulado) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(bulletin.dataFechamento.trim()) ||
         typeof proximoBoletim !== 'string' ||
         !proximoBoletim.trim()
       ) {
         return res.status(400).json({ error: 'Dados do boletim de medição inválidos.' });
       }
 
-      await closeMeasurementBulletinForUser(
+      const createdBulletin = await closeMeasurementBulletinForUser(
         req.user!.uid,
         projectId,
         {
-          id: bulletin.id,
-          codigo: bulletin.codigo.trim(),
-          periodoLabel:
-            typeof bulletin.periodoLabel === 'string' ? bulletin.periodoLabel.trim() : '',
-          dataFechamento: bulletin.dataFechamento,
-          observacoes:
-            typeof bulletin.observacoes === 'string' ? bulletin.observacoes.trim() : '',
-          valorAnterior: bulletin.valorAnterior,
-          valorPeriodo: bulletin.valorPeriodo,
-          valorAcumulado: bulletin.valorAcumulado,
-          itensSnapshot: Array.isArray(bulletin.itensSnapshot) ? bulletin.itensSnapshot : [],
+          id: clampString(bulletin.id, 80),
+          codigo: clampString(bulletin.codigo, 40).toUpperCase(),
+          periodoLabel: clampString(bulletin.periodoLabel, 120),
+          dataFechamento: bulletin.dataFechamento.trim(),
+          observacoes: clampString(bulletin.observacoes, 1500),
         },
-        proximoBoletim.trim()
+        clampString(proximoBoletim, 80)
       );
-      res.status(201).json({ ok: true });
+      res.status(201).json({ ok: true, bulletin: createdBulletin });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Erro ao fechar boletim de medição.';
-      res.status(500).json({ error: msg });
+      handleRouteError(res, error, 'Erro ao fechar boletim de medição.');
     }
   });
 
@@ -501,8 +758,24 @@ async function startServer() {
     }
   });
 
-  // --- Gemini Vision RNC Photo Diagnostic Route ---
-  app.post('/api/rnc/analyze-photo', optionalAuth, async (req: AuthRequest, res) => {
+  const visionRateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: 12,
+    message: 'Limite temporário de análises fotográficas atingido. Aguarde alguns minutos e tente novamente.',
+  });
+
+  const chatRateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: 25,
+    message: 'Limite temporário de mensagens ao consultor atingido. Aguarde alguns minutos e tente novamente.',
+  });
+
+  // --- Gemini Vision RNC Photo Diagnostic Route (Authenticated + Rate-Limited) ---
+  app.post(
+    '/api/rnc/analyze-photo',
+    requireAuth,
+    visionRateLimiter,
+    async (req: AuthRequest, res) => {
     try {
       const { imageDataUrl, nucleo, localExato, normasCatalogo } = req.body ?? {};
       if (typeof imageDataUrl !== 'string' || !imageDataUrl.startsWith('data:image/')) {
@@ -638,11 +911,9 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Gemini RNC photo analysis error:', error);
-      const errMsg =
-        error instanceof Error
-          ? error.message
-          : 'Erro ao analisar a foto com o Gemini. Tente novamente.';
-      res.status(502).json({ error: errMsg });
+      res.status(502).json({
+        error: 'Não foi possível concluir a análise automática da fotografia agora. Tente novamente em instantes.',
+      });
     }
   });
 
@@ -677,7 +948,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/chat', optionalAuth, async (req: AuthRequest, res) => {
+  app.post('/api/chat', requireAuth, chatRateLimiter, async (req: AuthRequest, res) => {
     try {
       const { message, model, history, workspaceContext } = req.body ?? {};
       const projectId = resolveProjectId(req);
@@ -745,9 +1016,9 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Gemini chat endpoint error:', error);
-      const errMsg =
-        error instanceof Error ? error.message : 'Erro ao consultar o assistente técnico.';
-      res.status(502).json({ error: errMsg });
+      res.status(502).json({
+        error: 'Não foi possível consultar o assistente técnico no momento. Tente novamente em instantes.',
+      });
     }
   });
 
