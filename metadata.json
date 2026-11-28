@@ -1,0 +1,8 @@
+{
+  "name": "ObraCampo",
+  "description": "Sistema integrado de gestão de campo, diário de obra, boletim de medição com Curva S e registro fotográfico de não conformidades (RNC) para fiscalização de saneamento e edificações.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
